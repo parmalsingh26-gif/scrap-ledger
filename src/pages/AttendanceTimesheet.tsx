@@ -358,7 +358,7 @@ export function AttendanceTimesheet() {
       emps.some(e => e.status.some(s => s !== '' && s !== 'SUNDAY'));
 
     try {
-      const saved: Employee[] = forceSeed ? [] : await authFetch(`/api/attendance/${y}/${m}`).then(r=> r.ok ? r.json() : []);
+      const saved: Employee[] = forceSeed ? [] : await authFetch(`/api/attendance/${y}/${m}`).then(r => (r.ok ? r.json() : []));
       if(Array.isArray(saved) && saved.length>0 && hasRealStatus(saved)) {
         // Month has actual user-entered data — preserve ALL user edits (never overwrite from static JSON!)
         const aligned = saved.map(e => {
@@ -391,9 +391,10 @@ export function AttendanceTimesheet() {
     saveTimer.current = setTimeout(async()=>{
       setSaving(true);
       try {
-        const r = await authFetch(`/api/attendance/${targetY}/${targetM}`,{
-          method:'PUT', headers:{'Content-Type':'application/json'},
-          body:JSON.stringify({employees}),
+        const r = await authFetch(`/api/attendance/${targetY}/${targetM}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ employees }),
         });
         if(!r.ok) {
           const errBody = await r.json().catch(() => ({}));

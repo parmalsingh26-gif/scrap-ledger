@@ -28,7 +28,7 @@ interface StorageUsage {
   percentUsed: string;
 }
 
-const API = '';
+const API = import.meta.env.PROD ? '' : 'http://localhost:5001';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 function formatSize(bytes: number): string {
@@ -126,7 +126,7 @@ export function DocumentManager() {
   const [uploadMode, setUploadMode] = useState<'files' | 'folder'>('files');
   const [docSearch, setDocSearch] = useState('');
   // Cache signed URLs for 50 min (they expire in 1 hour)
-  const signedUrlCache = useRef<Map<string, { url: string; fetchedAt: number }>>(new Map());
+  const signedUrlCache = useRef<Map<string, { url: string; authFetchedAt: number }>>(new Map());
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
 
@@ -134,13 +134,13 @@ export function DocumentManager() {
   const getSignedUrl = async (docId: string): Promise<string | null> => {
     const cached = signedUrlCache.current.get(docId);
     const CACHE_MS = 50 * 60 * 1000; // 50 minutes
-    if (cached && Date.now() - cached.fetchedAt < CACHE_MS) {
+    if (cached && Date.now() - cached.authFetchedAt < CACHE_MS) {
       return cached.url;
     }
     const res = await authFetch(`${API}/api/documents/${docId}/signed-url`);
     if (!res.ok) return null;
     const { url } = await res.json();
-    signedUrlCache.current.set(docId, { url, fetchedAt: Date.now() });
+    signedUrlCache.current.set(docId, { url, authFetchedAt: Date.now() });
     return url;
   };
 

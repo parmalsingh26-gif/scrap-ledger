@@ -5,7 +5,8 @@ interface AuthContextType {
   isLoggedIn: boolean;
   isAdmin: boolean;
   username: string;
-  loginApp: (username: string, password: string) => Promise<boolean> | boolean;
+  token: string | null;
+  loginApp: (username: string, password: string) => Promise<boolean>;
   logoutApp: () => void;
   login: (pin: string) => boolean;
   logout: () => void;
@@ -26,6 +27,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [username, setUsername] = useState(() => {
     return sessionStorage.getItem('loggedInUser') || '';
   });
+  const [token, setToken] = useState<string | null>(() => {
+    return sessionStorage.getItem('token');
+  });
 
   // Admin PIN state (existing functionality)
   const [isAdmin, setIsAdmin] = useState(() => {
@@ -44,10 +48,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // Stored credentials fallback (for offline PWA login)
   const getStoredPassword = () => localStorage.getItem('appPassword') || 'admin123';
 
-  // App login — verifies with backend & gets signed token, falls back gracefully if offline
+  // App login — verifies with backend & gets signed JWT token, falls back cleanly if offline
   const loginApp = async (user: string, pass: string): Promise<boolean> => {
-    const completeLogin = (u: string, token?: string) => {
-      if (token) setAuthToken(token);
+    const completeLogin = (u: string, jwtToken?: string) => {
+      if (jwtToken) {
+        setAuthToken(jwtToken);
+        setToken(jwtToken);
+      }
       setIsLoggedIn(true);
       setUsername(u);
       setIsAdmin(true);
@@ -68,7 +75,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           const data = await res.json();
           return completeLogin(data.username || user, data.token);
         }
-        // If server rejected (401), check legacy localStorage password only if user customized it locally before upgrade
         const localPass = localStorage.getItem('appPassword');
         if (res.status === 401 && localPass && user === 'admin' && pass === localPass) {
           return completeLogin(user);
@@ -93,8 +99,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setIsAdmin(false);
     setIsNotebookUnlocked(false);
     setUsername('');
+    setToken(null);
     sessionStorage.removeItem('isLoggedIn');
     sessionStorage.removeItem('loggedInUser');
+    sessionStorage.removeItem('token');
     sessionStorage.removeItem('isAdmin');
   };
 
@@ -167,7 +175,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   return (
     <AuthContext.Provider value={{
-      isLoggedIn, isAdmin, username,
+      isLoggedIn, isAdmin, username, token,
       loginApp, logoutApp,
       login, logout, updatePin, changePassword,
       isNotebookUnlocked, unlockNotebook, updateNotebookPin

@@ -6,7 +6,7 @@ const TOKEN_KEY = 'scrap_ledger_auth_token';
 
 export function getAuthToken(): string | null {
   try {
-    return sessionStorage.getItem(TOKEN_KEY);
+    return sessionStorage.getItem(TOKEN_KEY) || sessionStorage.getItem('token');
   } catch {
     return null;
   }
@@ -14,8 +14,13 @@ export function getAuthToken(): string | null {
 
 export function setAuthToken(token: string | null) {
   try {
-    if (token) sessionStorage.setItem(TOKEN_KEY, token);
-    else sessionStorage.removeItem(TOKEN_KEY);
+    if (token) {
+      sessionStorage.setItem(TOKEN_KEY, token);
+      sessionStorage.setItem('token', token);
+    } else {
+      sessionStorage.removeItem(TOKEN_KEY);
+      sessionStorage.removeItem('token');
+    }
   } catch {
     // ignore storage errors
   }
@@ -42,7 +47,10 @@ export function getAuthHeaders(extra?: HeadersInit): HeadersInit {
  * Works seamlessly with relative `/api/...` paths (via Vite proxy in dev) or full URLs.
  */
 export function authFetch(input: string, init?: RequestInit): Promise<Response> {
-  const headers = getAuthHeaders(init?.headers);
+  const headers = getAuthHeaders(init?.headers) as Record<string, string>;
+  if (typeof init?.body === 'string' && !headers['Content-Type'] && !headers['content-type']) {
+    headers['Content-Type'] = 'application/json';
+  }
   return fetch(input, { ...init, headers });
 }
 

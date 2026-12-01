@@ -95,7 +95,7 @@ export function StatusBadge({ status }: { status: RowStatus }) {
   return <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold border whitespace-nowrap ${cls}`}>{label}</span>;
 }
 
-// ─── API Base ─────────────────────────────────────────────────────────────────
+// ─── API Base (imported from apiClient at top) ───────────────────────────────
 
 async function mcrApi(path: string, options?: RequestInit) {
   const res = await authFetch(`${API_BASE}${path}`, {
@@ -862,7 +862,7 @@ async function migrateFromLocalStorage(apiBase: string): Promise<{ totalExtras: 
 
   if (!hasData) return { totalExtras: 0, totalEdits: 0 };
 
-  const res = await fetch(`${apiBase}/mcr/migrate`, {
+  const res = await authFetch(`${apiBase}/mcr/migrate`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ sections: payload })
@@ -1024,8 +1024,8 @@ export interface McrLotSuggestion {
   plNo?: string | null;
   section: 'lot' | 'mp';
   condnDate: string | null;
-  rate?: string | number;
-  saleValue?: string | number;
+  rate?: string | number | null;
+  saleValue?: string | number | null;
 }
 
 // getMcrLots is synchronous and only returns base JSON.
@@ -1047,8 +1047,8 @@ export function getMcrLots(): McrLotSuggestion[] {
     plNo: (r as any).plNo ?? null,
     section,
     condnDate: r.date ?? null,
-    rate: (r as any).rate,
-    saleValue: (r as any).saleValue,
+    rate: (r as any).rate ?? null,
+    saleValue: (r as any).saleValue ?? null,
   });
 
   return [
@@ -1095,6 +1095,8 @@ export function useMcrLots() {
           plNo: (r as any).plNo ?? null,
           section,
           condnDate: r.date ?? null,
+          rate: (r as any).rate ?? null,
+          saleValue: (r as any).saleValue ?? null,
         });
 
         setLots([

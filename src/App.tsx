@@ -9,6 +9,7 @@ import { Layout } from './components/Layout';
 import { LoginPage } from './pages/LoginPage';
 import { AuthProvider, useAuth } from './components/AuthProvider';
 import { SyncStatus } from './components/SyncStatus';
+import { ErrorBoundary } from './components/ErrorBoundary';
 
 // Route-level code splitting — drastically reduces initial bundle size & speeds up load
 const Dashboard = lazy(() => import('./pages/Dashboard').then(m => ({ default: m.Dashboard })));
@@ -72,7 +73,9 @@ export default function App() {
   return (
     <AuthProvider>
       <SyncStatus />
-      <AppContent />
+      <ErrorBoundary>
+        <AppContent />
+      </ErrorBoundary>
     </AuthProvider>
   );
 }
