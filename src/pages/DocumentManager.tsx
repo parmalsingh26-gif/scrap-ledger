@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { createPortal } from 'react-dom';
 import { authFetch } from '../lib/apiClient';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
@@ -826,8 +827,10 @@ export function DocumentManager() {
       </div>
 
       {/* ── Delete Confirm Modal ──────────────────────────────────── */}
-      {deleteConfirm && (
-        <div className="fixed inset-0 z-[200] bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+      {deleteConfirm && createPortal(
+        <div
+          style={{ position: 'fixed', inset: 0, width: '100vw', height: '100vh', zIndex: 99999, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', backgroundColor: 'rgba(0,0,0,0.6)', backdropFilter: 'blur(4px)' }}
+        >
           <div className="bg-surface rounded-3xl shadow-2xl p-6 max-w-sm w-full border border-white/20">
             <div className="flex items-center gap-3 mb-4">
               <div className="w-12 h-12 rounded-2xl bg-red-500/10 flex items-center justify-center">
@@ -844,12 +847,16 @@ export function DocumentManager() {
               <button onClick={() => handleDeleteDoc(deleteConfirm)} className="flex-1 py-3 rounded-2xl bg-error text-on-error font-semibold hover:bg-error/90 transition-all">Delete</button>
             </div>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
 
       {/* ── Preview Modal ─────────────────────────────────────────── */}
-      {previewDoc && (
-        <div className="fixed inset-0 z-[200] bg-black/80 backdrop-blur-md flex items-center justify-center p-4" onClick={() => { setPreviewDoc(null); setPreviewSignedUrl(null); }}>
+      {previewDoc && createPortal(
+        <div
+          style={{ position: 'fixed', inset: 0, width: '100vw', height: '100vh', zIndex: 99999, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', backgroundColor: 'rgba(0,0,0,0.8)', backdropFilter: 'blur(8px)' }}
+          onClick={() => { setPreviewDoc(null); setPreviewSignedUrl(null); }}
+        >
           <div className="relative max-w-4xl w-full max-h-[90vh] flex flex-col bg-surface rounded-3xl overflow-hidden shadow-2xl border border-white/20" onClick={e => e.stopPropagation()}>
             {/* Header */}
             <div className="flex items-center justify-between px-5 py-4 border-b border-white/20 bg-white/40 dark:bg-white/5">
@@ -916,7 +923,8 @@ export function DocumentManager() {
               )}
             </div>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
     </div>
   );

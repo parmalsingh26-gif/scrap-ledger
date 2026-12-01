@@ -81,11 +81,32 @@ export function LotQRModal({ data, onClose }: { data: LotQRData; onClose: () => 
 
   return createPortal(
     <div
-      className="fixed inset-0 z-[120000] bg-black/50 backdrop-blur-sm flex items-center justify-center p-4"
+      style={{
+        position: 'fixed',
+        inset: 0,
+        width: '100vw',
+        height: '100vh',
+        zIndex: 120000,
+        backgroundColor: 'rgba(15, 23, 42, 0.55)',
+        backdropFilter: 'blur(4px)',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        padding: '16px',
+      }}
       onClick={onClose}
     >
       <div
-        className="bg-white rounded-2xl shadow-2xl border border-gray-200 max-w-md w-full overflow-hidden"
+        style={{
+          backgroundColor: '#ffffff',
+          borderRadius: '16px',
+          width: '100%',
+          maxWidth: '420px',
+          maxHeight: '90vh',
+          overflowY: 'auto',
+          boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.35)',
+          border: '1px solid #e2e8f0',
+        }}
         onClick={e => e.stopPropagation()}
       >
         <div className="px-5 py-4 border-b border-gray-100 flex items-center justify-between bg-slate-50">
@@ -108,9 +129,9 @@ export function LotQRModal({ data, onClose }: { data: LotQRData; onClose: () => 
             <p className="font-mono font-extrabold text-lg text-slate-900 tracking-wide">{qrValue}</p>
             <p className="text-sm font-semibold text-primary">{data.itemName} — {data.quantity} {data.unit}</p>
             {data.firmName && <p className="text-xs text-slate-600">Buyer: <b>{data.firmName}</b></p>}
-            {data.totalAmount && (
+            {data.totalAmount ? (
               <p className="text-xs text-emerald-700 font-bold">Total: ₹{data.totalAmount.toLocaleString('en-IN')}</p>
-            )}
+            ) : null}
             <p className="text-[11px] text-slate-400">Scan this QR in Outward Entry to auto-fill Lot &amp; Material</p>
           </div>
         </div>

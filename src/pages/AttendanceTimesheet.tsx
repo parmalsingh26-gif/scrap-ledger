@@ -1,4 +1,5 @@
 import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
+import { createPortal } from 'react-dom';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import ExcelJS from 'exceljs';
@@ -1457,8 +1458,8 @@ export function AttendanceTimesheet() {
       </div>
 
       {/* ── Add Employee Modal ── */}
-      {showAddEmp && (
-        <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
+      {showAddEmp && createPortal(
+        <div style={{ position: 'fixed', inset: 0, width: '100vw', height: '100vh', zIndex: 99999, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', backgroundColor: 'rgba(0,0,0,0.5)' }}>
           <div className="bg-white p-6 rounded shadow-xl w-[350px] max-w-[90vw] shrink-0">
             <h2 className="font-bold text-lg mb-4 text-[#12213D]">Add New Employee</h2>
             <form onSubmit={e=>{
@@ -1479,12 +1480,13 @@ export function AttendanceTimesheet() {
               </div>
             </form>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
 
       {/* ── JSON Import Modal ── */}
-      {showImport && (
-        <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
+      {showImport && createPortal(
+        <div style={{ position: 'fixed', inset: 0, width: '100vw', height: '100vh', zIndex: 99999, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', backgroundColor: 'rgba(0,0,0,0.5)' }}>
           <div className="bg-white p-6 rounded shadow-xl w-[450px] max-w-[90vw] shrink-0">
             <h2 className="font-bold text-lg mb-4 text-[#12213D]">Import Month Data (JSON)</h2>
             <input type="file" accept=".json" onChange={async (e)=>{
@@ -1542,7 +1544,8 @@ export function AttendanceTimesheet() {
               }} className="px-3 py-1.5 bg-[#12213D] text-white rounded hover:bg-opacity-90 text-[13px] disabled:opacity-50">Import</button>
             </div>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
     </>
   );

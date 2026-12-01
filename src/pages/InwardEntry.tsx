@@ -3,6 +3,8 @@ import { db, useLiveQuery } from '../db/db';
 import { CategoryBadge } from '../components/CategoryBadge';
 import { format } from 'date-fns';
 
+function getToday() { return new Date().toISOString().split('T')[0]; }
+
 export function InwardEntry() {
   const items = useLiveQuery(() => db.items.toArray());
   const categories = useLiveQuery(() => db.categories.toArray());
@@ -12,8 +14,9 @@ export function InwardEntry() {
   const [selectedItemId, setSelectedItemId] = useState<string>('');
   const [quantity, setQuantity] = useState<string>('');
   const [unitId, setUnitId] = useState<string>('');
-  const [date, setDate] = useState<string>(new Date().toISOString().split('T')[0]);
+  const [date, setDate] = useState<string>(getToday);
   const [lotNumber, setLotNumber] = useState<string>('');
+  const [rate, setRate] = useState<string>('');
 
   const [machineType, setMachineType] = useState<'MG' | 'BG' | ''>('');
   const [coverType, setCoverType] = useState<'RC' | 'FC' | ''>('');
@@ -41,7 +44,13 @@ export function InwardEntry() {
   }, [lotNumber, inwardEntries, itemMap, unitMap]);
 
   // ── Today's recent entries (last 5) ──────────────────────────────────────
-  const todayStr = new Date().toISOString().split('T')[0];
+  const todayStr = getToday();
+  const calculatedValue = useMemo(() => {
+    const q = Number(quantity);
+    const r = Number(rate);
+    if (!q || !r) return null;
+    return +(q * r).toFixed(2);
+  }, [quantity, rate]);
   const recentEntries = useMemo(() => {
     if (!inwardEntries) return [];
     return [...inwardEntries]
@@ -89,8 +98,9 @@ export function InwardEntry() {
     setRcCount(lastEntry.rcCount ? String(lastEntry.rcCount) : '');
     setFcCount(lastEntry.fcCount ? String(lastEntry.fcCount) : '');
     setWeightPerNos(lastEntry.weightPerNos ? String(lastEntry.weightPerNos) : '');
+    setRate(lastEntry.rate ? String(lastEntry.rate) : '');
     setLotNumber(''); // lot number intentionally not copied
-    setDate(todayStr);
+    setDate(getToday());
   };
 
   if (!items || !categories || !units) return null;
@@ -118,12 +128,15 @@ export function InwardEntry() {
         rcCount: rcCount ? Number(rcCount) : undefined,
         fcCount: fcCount ? Number(fcCount) : undefined,
         weightPerNos: weightPerNos ? Number(weightPerNos) : undefined,
+        rate: rate ? Number(rate) : undefined,
+        totalValue: calculatedValue ?? undefined,
       });
 
       setStatus({ type: 'success', msg: '✅ Inward entry recorded successfully!' });
       setSelectedItemId('');
       setQuantity('');
       setLotNumber('');
+      setRate('');
       setMachineType('');
       setCoverType('');
       setRcCount('');
@@ -334,6 +347,29 @@ export function InwardEntry() {
               <div className="absolute left-4 top-5 pointer-events-none text-outline-variant">
                 <span className="material-symbols-outlined text-[20px]">calendar_today</span>
               </div>
+            </div>
+
+            {/* Optional Rate & Live Total Value */}
+            <div className="space-y-2 relative pt-2 col-span-1 md:col-span-1">
+              <input
+                type="number" step="0.01" min="0"
+                className="glass-input floating-input w-full rounded-xl py-3 pl-12 pr-4 font-data-mono text-on-surface focus:outline-none placeholder-transparent"
+                value={rate}
+                onChange={(e) => setRate(e.target.value)}
+                placeholder="Rate"
+                id="inward-rate"
+              />
+              <label htmlFor="inward-rate" className="floating-label absolute left-12 top-5 font-body-md text-body-md text-outline transition-all duration-200 pointer-events-none">
+                Rate (₹/{selectedUnitName || 'unit'}, optional)
+              </label>
+              <div className="absolute left-4 top-5 pointer-events-none text-outline-variant">
+                <span className="material-symbols-outlined text-[20px]">currency_rupee</span>
+              </div>
+              {calculatedValue !== null && (
+                <p className="text-xs font-bold text-emerald-700 ml-1 mt-1">
+                  Est. Value: ₹{calculatedValue.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+                </p>
+              )}
             </div>
           </div>
 

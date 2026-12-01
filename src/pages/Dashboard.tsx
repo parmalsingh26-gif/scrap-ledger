@@ -905,8 +905,8 @@ export function Dashboard() {
       </div>
       
       {/* PIN Prompt Modal */}
-      {pinPrompt && !isAdmin && (
-         <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-inverse-surface/40 backdrop-blur-sm">
+      {pinPrompt && !isAdmin && createPortal(
+         <div style={{ position: 'fixed', inset: 0, width: '100vw', height: '100vh', zIndex: 99999, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', backgroundColor: 'rgba(15, 23, 42, 0.45)', backdropFilter: 'blur(4px)' }}>
             <div className="glass-card rounded-2xl p-8 max-w-sm w-full text-center flex flex-col items-center relative">
                <button onClick={() => setPinPrompt(false)} className="absolute top-4 right-4 text-outline hover:text-on-surface">
                   <span className="material-symbols-outlined">close</span>
@@ -931,7 +931,8 @@ export function Dashboard() {
                   </button>
                </form>
             </div>
-         </div>
+         </div>,
+         document.body
       )}
 
       {historyItem && createPortal(

@@ -28,7 +28,7 @@ import {
 } from '../utils/exportTheme';
 
 type TabType = 'all' | 'inward' | 'outward';
-type FilterType = 'daily' | 'monthly' | 'yearly';
+type FilterType = 'daily' | 'monthly' | 'yearly' | 'all';
 
 interface CombinedEntry {
   _type: 'INWARD' | 'OUTWARD';
@@ -588,8 +588,9 @@ export function EntryHistory() {
   const pendingOnly = searchParams.get('filter') === 'pending';
 
   const [activeTab, setActiveTab] = useState<TabType>(() => pendingOnly ? 'outward' : 'all');
-  const [filterType, setFilterType] = useState<FilterType>(() => pendingOnly ? 'yearly' : 'daily');
+  const [filterType, setFilterType] = useState<FilterType>(() => pendingOnly ? 'all' : 'daily');
   const [searchTerm, setSearchTerm] = useState(() => searchParams.get('q') || '');
+  const [visibleLimit, setVisibleLimit] = useState(100);
 
   useEffect(() => {
     if (pendingOnly) {
@@ -603,6 +604,10 @@ export function EntryHistory() {
   const [selectedDate, setSelectedDate] = useState<string>(format(today, 'yyyy-MM-dd'));
   const [selectedMonth, setSelectedMonth] = useState<string>(format(today, 'yyyy-MM'));
   const [selectedYear, setSelectedYear] = useState<string>(format(today, 'yyyy'));
+
+  useEffect(() => {
+    setVisibleLimit(100);
+  }, [activeTab, filterType, selectedDate, selectedMonth, selectedYear, searchTerm, pendingOnly]);
 
   const [editingEntry, setEditingEntry] = useState<InwardEntry | null>(null);
   const [editingOutwardEntry, setEditingOutwardEntry] = useState<OutwardEntry | null>(null);
@@ -657,7 +662,7 @@ export function EntryHistory() {
           const d = parseISO(selectedYear + '-01-01');
           return isWithinInterval(entryDate, { start: startOfYear(d), end: endOfYear(d) });
         }
-        return true;
+        return true; // 'all' (All Time)
       });
     }
 
@@ -694,7 +699,8 @@ export function EntryHistory() {
   const filterLabel = useMemo(() => {
     if (filterType === 'daily') return format(parseISO(selectedDate), 'dd-MMM-yyyy');
     if (filterType === 'monthly') return format(parseISO(selectedMonth + '-01'), 'MMM-yyyy');
-    return selectedYear;
+    if (filterType === 'yearly') return selectedYear;
+    return 'All-Time';
   }, [filterType, selectedDate, selectedMonth, selectedYear]);
 
   const handleDeleteInward = async (id: number) => {
@@ -880,6 +886,7 @@ export function EntryHistory() {
               { key: 'daily', label: 'Daily' },
               { key: 'monthly', label: 'Monthly' },
               { key: 'yearly', label: 'Yearly' },
+              { key: 'all', label: 'All Time' },
             ] as { key: FilterType; label: string }[]).map(f => (
               <button
                 key={f.key}
@@ -974,13 +981,14 @@ export function EntryHistory() {
           <p className="font-body-sm text-body-sm text-outline">
             {filterType === 'daily' ? `${format(parseISO(selectedDate), 'dd MMM yyyy')} ki` :
               filterType === 'monthly' ? `${format(parseISO(selectedMonth + '-01'), 'MMMM yyyy')} ki` :
-              `${selectedYear} ki`} koi entry nahi hai.
+              filterType === 'yearly' ? `${selectedYear} ki` :
+              'Selected filter me'} koi entry nahi hai.
           </p>
           <p className="text-xs text-outline mt-1 opacity-70">Filter ya search badlo.</p>
         </div>
       ) : (
         <div className="space-y-3">
-          {combinedEntries.map((entry, idx) => {
+          {combinedEntries.slice(0, visibleLimit).map((entry, idx) => {
             const isOut = entry._type === 'OUTWARD';
             const raw = entry.raw;
             const item = itemMap.get((raw as any).itemId);
@@ -1057,6 +1065,14 @@ export function EntryHistory() {
                               Sold: <span className="font-semibold text-on-surface">{format(parseISO(outwardRaw.dateSold), 'dd MMM yyyy')}</span>
                             </span>
                           )}
+                          {(outwardRaw.rate || outwardRaw.totalAmount) && (
+                            <span className="flex items-center gap-1 text-xs text-emerald-700 font-semibold">
+                              <span className="material-symbols-outlined text-[12px]">currency_rupee</span>
+                              {outwardRaw.totalAmount
+                                ? `₹${Number(outwardRaw.totalAmount).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`
+                                : `₹${Number(outwardRaw.rate).toLocaleString('en-IN')}/${unitName}`}
+                            </span>
+                          )}
                         </>
                       )}
                       {!isOut && inwardRaw && (
@@ -1077,6 +1093,14 @@ export function EntryHistory() {
                             <span className="flex items-center gap-1 text-xs text-outline">
                               {inwardRaw.rcCount ? <span className="text-blue-700 font-bold">RC:{inwardRaw.rcCount}</span> : null}
                               {inwardRaw.fcCount ? <span className="text-purple-700 font-bold ml-1">FC:{inwardRaw.fcCount}</span> : null}
+                            </span>
+                          )}
+                          {(inwardRaw.rate || inwardRaw.totalValue) && (
+                            <span className="flex items-center gap-1 text-xs text-emerald-700 font-semibold">
+                              <span className="material-symbols-outlined text-[12px]">currency_rupee</span>
+                              {inwardRaw.totalValue
+                                ? `₹${Number(inwardRaw.totalValue).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`
+                                : `₹${Number(inwardRaw.rate).toLocaleString('en-IN')}/${unitName}`}
                             </span>
                           )}
                         </>
@@ -1196,6 +1220,22 @@ export function EntryHistory() {
               </div>
             );
           })}
+          {combinedEntries.length > visibleLimit && (
+            <div className="flex items-center justify-center gap-3 pt-3">
+              <button
+                onClick={() => setVisibleLimit(l => l + 100)}
+                className="px-4 py-2 rounded-xl bg-indigo-50 text-indigo-700 border border-indigo-200 text-xs font-bold hover:bg-indigo-100 transition-colors"
+              >
+                Load 100 More ({combinedEntries.length - visibleLimit} remaining)
+              </button>
+              <button
+                onClick={() => setVisibleLimit(combinedEntries.length)}
+                className="px-4 py-2 rounded-xl bg-white text-slate-600 border border-slate-200 text-xs font-semibold hover:bg-slate-50 transition-colors"
+              >
+                Show All ({combinedEntries.length})
+              </button>
+            </div>
+          )}
         </div>
       )}
 

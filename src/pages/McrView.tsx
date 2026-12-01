@@ -172,6 +172,22 @@ function useSection<T extends { id: string; _isNew?: boolean }>(section: string)
   return { extras, edits, loading, saveExtra, deleteExtra, saveEdit, deleteEdit };
 }
 
+function updateMcrBuf<T extends Record<string, any>>(
+  prev: Partial<T>,
+  key: string,
+  val: string
+): Partial<T> {
+  const next: any = { ...prev, [key]: val };
+  if (key === 'qty' || key === 'rate') {
+    const q = Number(key === 'qty' ? val : next.qty);
+    const r = Number(key === 'rate' ? val : next.rate);
+    if (q > 0 && r > 0 && !Number.isNaN(q) && !Number.isNaN(r)) {
+      next.saleValue = String(+(q * r).toFixed(2));
+    }
+  }
+  return next;
+}
+
 // ─── Lot Tab ─────────────────────────────────────────────────────────────────
 
 function LotTab() {
@@ -183,6 +199,9 @@ function LotTab() {
   const [statusFilter, setStatusFilter] = useState<'all' | 'pending' | 'delivered' | 'cancelled'>('all');
   const [saved, setSaved] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [rowLimit, setRowLimit] = useState(100);
+
+  useEffect(() => { setRowLimit(100); }, [search, statusFilter]);
 
   const allRows = useMemo(() => {
     const merged = base.map(r => ({ ...r, ...(edits[r.id] || {}) }));
@@ -323,7 +342,7 @@ function LotTab() {
                   <input
                     type={f.type || 'text'}
                     value={(editBuf[f.key] as string) ?? ''}
-                    onChange={e => setEditBuf(p => ({ ...p, [f.key]: e.target.value }))}
+                    onChange={e => setEditBuf(p => updateMcrBuf(p, f.key as string, e.target.value))}
                     placeholder={f.placeholder}
                     className="w-full bg-white border border-outline-variant/30 rounded-lg px-3 py-2 text-sm text-on-surface focus:outline-none focus:ring-2 focus:ring-primary/30 focus:border-primary transition-all"
                   />
@@ -359,7 +378,7 @@ function LotTab() {
               </tr>
             </thead>
             <tbody>
-              {filtered.map((row, i) => {
+              {filtered.slice(0, rowLimit).map((row, i) => {
                 const isNew = !!row._isNew;
                 const isEditing = editingId === row.id;
                 const hasEdit = !isNew && !!edits[row.id];
@@ -437,19 +456,31 @@ function LotTab() {
                 );
               })}
               {filtered.length === 0 && (
-                <tr><td colSpan={14} className="px-4 py-10 text-center text-outline italic">Koi record nahi mila — search filter clear karein</td></tr>
+                <tr><td colSpan={16} className="px-4 py-10 text-center text-outline italic">Koi record nahi mila — search filter clear karein</td></tr>
               )}
             </tbody>
           </table>
         </div>
-        <div className="px-4 py-2.5 bg-surface-container-low/50 border-t border-outline-variant/10 flex items-center justify-between">
-          <p className="text-xs text-outline"><span className="font-bold text-on-surface">{filtered.length}</span> of <span className="font-bold">{allRows.length}</span> rows shown
+        <div className="px-4 py-2.5 bg-surface-container-low/50 border-t border-outline-variant/10 flex flex-wrap items-center justify-between gap-2">
+          <p className="text-xs text-outline"><span className="font-bold text-on-surface">{Math.min(rowLimit, filtered.length)}</span> of <span className="font-bold">{filtered.length}</span> filtered ({allRows.length} total)
             {extras.length > 0 && <span className="ml-2 text-blue-600 font-medium">• {extras.length} cloud added</span>}
             {Object.keys(edits).length > 0 && <span className="ml-2 text-violet-600 font-medium">• {Object.keys(edits).length} edited</span>}
           </p>
-          <button onClick={addRow} className="flex items-center gap-1.5 text-xs text-primary font-bold hover:underline">
-            <span className="material-symbols-outlined text-[14px]">add_circle</span>Add New Row
-          </button>
+          <div className="flex items-center gap-3">
+            {filtered.length > rowLimit && (
+              <>
+                <button onClick={() => setRowLimit(l => l + 150)} className="text-xs text-indigo-600 font-bold hover:underline">
+                  + Load 150 More
+                </button>
+                <button onClick={() => setRowLimit(filtered.length)} className="text-xs text-slate-600 font-semibold hover:underline">
+                  Show All ({filtered.length})
+                </button>
+              </>
+            )}
+            <button onClick={addRow} className="flex items-center gap-1.5 text-xs text-primary font-bold hover:underline">
+              <span className="material-symbols-outlined text-[14px]">add_circle</span>Add New Row
+            </button>
+          </div>
         </div>
       </div>
     </div>
@@ -466,6 +497,8 @@ function CoachTab() {
   const [search, setSearch] = useState('');
   const [saved, setSaved] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [rowLimit, setRowLimit] = useState(100);
+  useEffect(() => { setRowLimit(100); }, [search]);
 
   const allRows = useMemo(() => [...base.map(r => ({ ...r, ...(edits[r.id] || {}) })), ...extras], [edits, extras, base]);
   const filtered = useMemo(() => {
@@ -528,7 +561,7 @@ function CoachTab() {
               {fields.map(f => (
                 <div key={f.key as string} className="space-y-1">
                   <label className="text-[10px] font-bold text-outline uppercase tracking-wider">{f.label}</label>
-                  <input type={f.type || 'text'} value={(editBuf[f.key] as string) ?? ''} onChange={e => setEditBuf(p => ({ ...p, [f.key]: e.target.value }))} placeholder={f.placeholder}
+                  <input type={f.type || 'text'} value={(editBuf[f.key] as string) ?? ''} onChange={e => setEditBuf(p => updateMcrBuf(p, f.key as string, e.target.value))} placeholder={f.placeholder}
                     className="w-full bg-white border border-indigo-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-300" />
                 </div>
               ))}
@@ -547,7 +580,7 @@ function CoachTab() {
               </tr>
             </thead>
             <tbody>
-              {filtered.map((row, i) => {
+              {filtered.slice(0, rowLimit).map((row, i) => {
                 const isNew = !!row._isNew; const hasEdit = !isNew && !!edits[row.id]; const status = getStatus(row);
                 const rowBg = saved === row.id ? 'bg-emerald-50' : isNew ? 'bg-blue-50/50' : hasEdit ? 'bg-violet-50/50' : status === 'pending' ? 'bg-amber-50/30' : 'bg-white/60 hover:bg-white/90';
                 return (
@@ -577,13 +610,16 @@ function CoachTab() {
                   </tr>
                 );
               })}
-              {filtered.length === 0 && <tr><td colSpan={12} className="px-4 py-10 text-center text-outline italic">Koi record nahi mila</td></tr>}
+              {filtered.length === 0 && <tr><td colSpan={16} className="px-4 py-10 text-center text-outline italic">Koi record nahi mila</td></tr>}
             </tbody>
           </table>
         </div>
         <div className="px-4 py-2.5 bg-surface-container-low/50 border-t border-outline-variant/10 flex justify-between items-center">
-          <p className="text-xs text-outline">{filtered.length} of {allRows.length} shown</p>
-          <button onClick={addRow} className="flex items-center gap-1.5 text-xs text-indigo-600 font-bold hover:underline"><span className="material-symbols-outlined text-[14px]">add_circle</span>Add Row</button>
+          <p className="text-xs text-outline">{Math.min(rowLimit, filtered.length)} of {filtered.length} shown ({allRows.length} total)</p>
+          <div className="flex items-center gap-3">
+            {filtered.length > rowLimit && <button onClick={() => setRowLimit(filtered.length)} className="text-xs text-indigo-600 font-bold hover:underline">Show All ({filtered.length})</button>}
+            <button onClick={addRow} className="flex items-center gap-1.5 text-xs text-indigo-600 font-bold hover:underline"><span className="material-symbols-outlined text-[14px]">add_circle</span>Add Row</button>
+          </div>
         </div>
       </div>
     </div>
@@ -600,6 +636,8 @@ function WtaTab() {
   const [search, setSearch] = useState('');
   const [saved, setSaved] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [rowLimit, setRowLimit] = useState(100);
+  useEffect(() => { setRowLimit(100); }, [search]);
 
   const allRows = useMemo(() => [...base.map(r => ({ ...r, ...(edits[r.id] || {}) })), ...extras], [edits, extras, base]);
   const filtered = useMemo(() => {
@@ -657,7 +695,7 @@ function WtaTab() {
               {fields.map(f => (
                 <div key={f.key} className="space-y-1">
                   <label className="text-[10px] font-bold text-outline uppercase tracking-wider">{f.label}</label>
-                  <input type={f.type || 'text'} value={(editBuf as any)[f.key] ?? ''} onChange={e => setEditBuf(p => ({ ...p, [f.key]: e.target.value }))}
+                  <input type={f.type || 'text'} value={(editBuf as any)[f.key] ?? ''} onChange={e => setEditBuf(p => updateMcrBuf(p, f.key, e.target.value))}
                     className="w-full bg-white border border-emerald-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-300" />
                 </div>
               ))}
@@ -676,7 +714,7 @@ function WtaTab() {
               </tr>
             </thead>
             <tbody>
-              {filtered.map((row, i) => {
+              {filtered.slice(0, rowLimit).map((row, i) => {
                 const isNew = !!row._isNew; const hasEdit = !isNew && !!edits[row.id]; const status = getStatus(row);
                 const rowBg = saved === row.id ? 'bg-emerald-50' : isNew ? 'bg-blue-50/50' : hasEdit ? 'bg-violet-50/50' : status === 'pending' ? 'bg-amber-50/30' : 'bg-white/60 hover:bg-white/90';
                 return (
@@ -704,11 +742,14 @@ function WtaTab() {
                   </tr>
                 );
               })}
-              {filtered.length === 0 && <tr><td colSpan={12} className="px-4 py-10 text-center text-outline italic">Koi record nahi mila</td></tr>}
+              {filtered.length === 0 && <tr><td colSpan={16} className="px-4 py-10 text-center text-outline italic">Koi record nahi mila</td></tr>}
             </tbody>
           </table>
         </div>
-        <div className="px-4 py-2.5 bg-surface-container-low/50 border-t border-outline-variant/10 flex justify-between"><p className="text-xs text-outline">{filtered.length} of {allRows.length}</p></div>
+        <div className="px-4 py-2.5 bg-surface-container-low/50 border-t border-outline-variant/10 flex justify-between items-center">
+          <p className="text-xs text-outline">{Math.min(rowLimit, filtered.length)} of {filtered.length} shown ({allRows.length} total)</p>
+          {filtered.length > rowLimit && <button onClick={() => setRowLimit(filtered.length)} className="text-xs text-primary font-bold hover:underline">Show All ({filtered.length})</button>}
+        </div>
       </div>
     </div>
   );
@@ -724,6 +765,8 @@ function MPTab() {
   const [search, setSearch] = useState('');
   const [saved, setSaved] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [rowLimit, setRowLimit] = useState(100);
+  useEffect(() => { setRowLimit(100); }, [search]);
 
   const allRows = useMemo(() => [...base.map(r => ({ ...r, ...(edits[r.id] || {}) })), ...extras], [edits, extras, base]);
   const filtered = useMemo(() => {
@@ -782,7 +825,7 @@ function MPTab() {
               {fields.map(f => (
                 <div key={f.key} className="space-y-1">
                   <label className="text-[10px] font-bold text-outline uppercase tracking-wider">{f.label}</label>
-                  <input type={f.type || 'text'} value={(editBuf as any)[f.key] ?? ''} onChange={e => setEditBuf(p => ({ ...p, [f.key]: e.target.value }))}
+                  <input type={f.type || 'text'} value={(editBuf as any)[f.key] ?? ''} onChange={e => setEditBuf(p => updateMcrBuf(p, f.key, e.target.value))}
                     className="w-full bg-white border border-violet-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-violet-300" />
                 </div>
               ))}
@@ -801,7 +844,7 @@ function MPTab() {
               </tr>
             </thead>
             <tbody>
-              {filtered.map((row, i) => {
+              {filtered.slice(0, rowLimit).map((row, i) => {
                 const isNew = !!row._isNew; const hasEdit = !isNew && !!edits[row.id]; const status = getStatus(row);
                 const rowBg = saved === row.id ? 'bg-emerald-50' : isNew ? 'bg-blue-50/50' : hasEdit ? 'bg-violet-50/50' : status === 'pending' ? 'bg-amber-50/30' : 'bg-white/60 hover:bg-white/90';
                 return (
@@ -831,11 +874,14 @@ function MPTab() {
                   </tr>
                 );
               })}
-              {filtered.length === 0 && <tr><td colSpan={14} className="px-4 py-10 text-center text-outline italic">Koi record nahi mila</td></tr>}
+              {filtered.length === 0 && <tr><td colSpan={16} className="px-4 py-10 text-center text-outline italic">Koi record nahi mila</td></tr>}
             </tbody>
           </table>
         </div>
-        <div className="px-4 py-2.5 bg-surface-container-low/50 border-t border-outline-variant/10 flex justify-between"><p className="text-xs text-outline">{filtered.length} of {allRows.length}</p></div>
+        <div className="px-4 py-2.5 bg-surface-container-low/50 border-t border-outline-variant/10 flex justify-between items-center">
+          <p className="text-xs text-outline">{Math.min(rowLimit, filtered.length)} of {filtered.length} shown ({allRows.length} total)</p>
+          {filtered.length > rowLimit && <button onClick={() => setRowLimit(filtered.length)} className="text-xs text-primary font-bold hover:underline">Show All ({filtered.length})</button>}
+        </div>
       </div>
     </div>
   );
@@ -876,7 +922,7 @@ async function migrateFromLocalStorage(apiBase: string): Promise<{ totalExtras: 
 type TabId = 'summary' | 'lot' | 'coach' | 'wta' | 'mp';
 
 const TABS: { id: TabId; label: string; icon: string; count: number | string }[] = [
-  { id: 'summary', label: 'Summary Analytics', icon: 'analytics', count: '8' },
+  { id: 'summary', label: 'Summary Analytics', icon: 'analytics', count: '9' },
   { id: 'lot', label: 'Lot Material', icon: 'inventory_2', count: (mcrData.lotMaterialPosition as any[]).length },
   { id: 'coach', label: 'Coach', icon: 'train', count: (mcrData.coachPosition as any[]).length },
   { id: 'wta', label: 'WTA', icon: 'local_shipping', count: (mcrData.wtaPosition as any[]).length },
@@ -1022,97 +1068,88 @@ export interface McrLotSuggestion {
   status: RowStatus;
   scrNo: string | null;
   plNo?: string | null;
-  section: 'lot' | 'mp';
+  section: 'lot' | 'mp' | 'wta' | 'coach';
   condnDate: string | null;
   rate?: string | number | null;
   saleValue?: string | number | null;
+  _isNew?: boolean;
 }
 
-// getMcrLots is synchronous and only returns base JSON.
+function rowToSuggestion(r: any, section: 'lot' | 'mp' | 'wta' | 'coach'): McrLotSuggestion {
+  return {
+    id: r.id,
+    lotNo: r.lotNo ?? r.poNo ?? null,
+    material: r.material || (r.coachNo ? `Coach ${r.coachNo}` : 'Material'),
+    qty: r.qty ?? 0,
+    unit: r.unit || (section === 'coach' ? 'Nos' : 'MT'),
+    purchaser: r.purchaser ?? r.transporter ?? null,
+    eAuctionDate: r.eAuctionDate ?? null,
+    deliveryDate: r.deliveryDate ?? null,
+    status: getStatus(r),
+    scrNo: r.scrNo ?? r.crReportNo ?? null,
+    plNo: r.plNo ?? null,
+    section,
+    condnDate: r.date ?? null,
+    rate: r.rate ?? null,
+    saleValue: r.saleValue ?? null,
+    _isNew: !!r._isNew,
+  };
+}
+
+// getMcrLots is synchronous and only returns base JSON across all 4 sections.
 export function getMcrLots(): McrLotSuggestion[] {
   const lotBase = mcrData.lotMaterialPosition as LotRow[];
   const mpBase = mcrData.mAndPItem as MPRow[];
-
-  const toSuggestion = (r: LotRow | MPRow, section: 'lot' | 'mp'): McrLotSuggestion => ({
-    id: r.id,
-    lotNo: r.lotNo ?? null,
-    material: r.material,
-    qty: r.qty,
-    unit: r.unit,
-    purchaser: r.purchaser ?? null,
-    eAuctionDate: (r as any).eAuctionDate ?? null,
-    deliveryDate: r.deliveryDate ?? null,
-    status: getStatus(r),
-    scrNo: (r as any).scrNo ?? null,
-    plNo: (r as any).plNo ?? null,
-    section,
-    condnDate: r.date ?? null,
-    rate: (r as any).rate ?? null,
-    saleValue: (r as any).saleValue ?? null,
-  });
+  const wtaBase = mcrData.wtaPosition as WtaRow[];
+  const coachBase = (mcrData.coachPosition as CoachRow[]).filter(r => r.lotNo);
 
   return [
-    ...lotBase.map(r => toSuggestion(r, 'lot')),
-    ...mpBase.map(r => toSuggestion(r, 'mp')),
+    ...lotBase.map(r => rowToSuggestion(r, 'lot')),
+    ...mpBase.map(r => rowToSuggestion(r, 'mp')),
+    ...wtaBase.map(r => rowToSuggestion(r, 'wta')),
+    ...coachBase.map(r => rowToSuggestion(r, 'coach')),
   ];
 }
 
-// useMcrLots is async and fetches cloud edits/extras so OutwardEntry sees the latest data
+// useMcrLots is async and fetches cloud edits/extras across all 4 sections so OutwardEntry sees the latest data
 export function useMcrLots() {
   const [lots, setLots] = useState<McrLotSuggestion[]>([]);
   const [loading, setLoading] = useState(true);
 
-  useEffect(() => {
-    async function load() {
-      try {
-        const lotBase = mcrData.lotMaterialPosition as LotRow[];
-        const mpBase = mcrData.mAndPItem as MPRow[];
+  const reload = useCallback(async () => {
+    setLoading(true);
+    try {
+      const sections: ('lot' | 'mp' | 'wta' | 'coach')[] = ['lot', 'mp', 'wta', 'coach'];
+      const baseMap: Record<string, any[]> = {
+        lot: mcrData.lotMaterialPosition as any[],
+        mp: mcrData.mAndPItem as any[],
+        wta: mcrData.wtaPosition as any[],
+        coach: mcrData.coachPosition as any[],
+      };
 
-        const [lotExtras, lotEdits, mpExtras, mpEdits] = await Promise.all([
-          mcrApi('/mcr/lot/extras').catch(() => []),
-          mcrApi('/mcr/lot/edits').catch(() => ({})),
-          mcrApi('/mcr/mp/extras').catch(() => []),
-          mcrApi('/mcr/mp/edits').catch(() => ({}))
-        ]);
+      const sectionResults = await Promise.all(
+        sections.map(async sec => {
+          const [ext, edt] = await Promise.all([
+            mcrApi(`/mcr/${sec}/extras`).catch(() => []),
+            mcrApi(`/mcr/${sec}/edits`).catch(() => ({})),
+          ]);
+          const merged = baseMap[sec].map(r => ({ ...r, ...(edt[r.id] || {}) }));
+          const all = [...merged, ...ext.map((x: any) => ({ ...x, _isNew: true }))];
+          const rows = sec === 'coach' ? all.filter(r => r.lotNo) : all;
+          return rows.map(r => rowToSuggestion(r, sec));
+        })
+      );
 
-        const mergedLot = lotBase.map(r => ({ ...r, ...(lotEdits[r.id] || {}) }));
-        const allLot = [...mergedLot, ...lotExtras];
-
-        const mergedMp = mpBase.map(r => ({ ...r, ...(mpEdits[r.id] || {}) }));
-        const allMp = [...mergedMp, ...mpExtras];
-
-        const toSuggestion = (r: LotRow | MPRow, section: 'lot' | 'mp'): McrLotSuggestion => ({
-          id: r.id,
-          lotNo: r.lotNo ?? null,
-          material: r.material,
-          qty: r.qty,
-          unit: r.unit,
-          purchaser: r.purchaser ?? null,
-          eAuctionDate: (r as any).eAuctionDate ?? null,
-          deliveryDate: r.deliveryDate ?? null,
-          status: getStatus(r),
-          scrNo: (r as any).scrNo ?? null,
-          plNo: (r as any).plNo ?? null,
-          section,
-          condnDate: r.date ?? null,
-          rate: (r as any).rate ?? null,
-          saleValue: (r as any).saleValue ?? null,
-        });
-
-        setLots([
-          ...allLot.map(r => toSuggestion(r, 'lot')),
-          ...allMp.map(r => toSuggestion(r, 'mp')),
-        ]);
-      } catch (e) {
-        console.error("Error loading MCR lots:", e);
-        // fallback to synchronous loading
-        setLots(getMcrLots());
-      } finally {
-        setLoading(false);
-      }
+      setLots(sectionResults.flat());
+    } catch (e) {
+      console.error('Error loading MCR lots:', e);
+      setLots(getMcrLots());
+    } finally {
+      setLoading(false);
     }
-    load();
   }, []);
 
-  return { lots, loading };
+  useEffect(() => { reload(); }, [reload]);
+
+  return { lots, loading, reload };
 }

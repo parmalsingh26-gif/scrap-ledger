@@ -5,44 +5,20 @@ import { CategoryBadge } from './CategoryBadge';
 import { useMcrLots, getMcrLots } from '../pages/McrView';
 import { API_BASE, authFetch } from '../lib/apiClient';
 
-// ── MCR API helper // Utility for API calls inside EditOutwardModal
-const MCR_API_BASE = API_BASE;
-
-async function mcrEditSave(section: string, rowId: string, data: Record<string, string>) {
+// ── Atomic MCR Sync Helper (server merges fields atomically — single fast POST)
+async function syncMcrRow(section: string, rowId: string, isExtra: boolean, data: Record<string, string>) {
   try {
-    const res = await authFetch(`${MCR_API_BASE}/mcr/${section}/edits`);
-    const allEdits = await res.json();
-    const existingEdits = allEdits[rowId] || {};
-    const mergedData = { ...existingEdits, ...data };
-
-    await authFetch(`${MCR_API_BASE}/mcr/${section}/edits`, {
+    const endpoint = isExtra ? `${API_BASE}/mcr/${section}/extras` : `${API_BASE}/mcr/${section}/edits`;
+    await authFetch(endpoint, {
       method: 'POST',
-      body: JSON.stringify({ rowId, data: mergedData }),
+      body: JSON.stringify({ rowId, data }),
     });
   } catch (e) {
     console.warn('[MCR Sync] Failed to update MCR:', e);
   }
 }
 
-async function mcrExtraUpdate(section: string, rowId: string, data: Record<string, string>) {
-  try {
-    const res = await authFetch(`${MCR_API_BASE}/mcr/${section}/extras`);
-    const allExtras = await res.json();
-    const existingExtra = allExtras.find((r: any) => r.id === rowId || r.rowId === rowId);
-    
-    if (existingExtra) {
-      const mergedData = { ...existingExtra, ...data };
-      delete mergedData._isNew;
-
-      await authFetch(`${MCR_API_BASE}/mcr/${section}/extras`, {
-        method: 'POST',
-        body: JSON.stringify({ rowId, data: mergedData }),
-      });
-    }
-  } catch (e) {
-    console.warn('[MCR Sync] Failed to update MCR extra:', e);
-  }
-}
+const GST_RATES = [0, 5, 12, 18];
 
 function isoToMcrDate(iso: string): string {
   if (!iso) return '';
@@ -87,6 +63,8 @@ export function EditOutwardModal({
   const [rcCount, setRcCount] = useState<string>(entry.rcCount ? String(entry.rcCount) : '');
   const [fcCount, setFcCount] = useState<string>(entry.fcCount ? String(entry.fcCount) : '');
   const [rate, setRate] = useState<string>(entry.rate ? String(entry.rate) : '');
+  const [gstRate, setGstRate] = useState<number>(entry.gstRate ?? 0);
+  const [applyTcs, setApplyTcs] = useState<boolean>(Boolean(entry.tcsApplied));
   const [weightPerNos, setWeightPerNos] = useState<string>(entry.weightPerNos ? String(entry.weightPerNos) : '');
   const isCoverItem = item.name.toLowerCase().includes('cover');
 
@@ -159,6 +137,15 @@ export function EditOutwardModal({
     deliveries.reduce((sum, d) => sum + (Number(d.quantity) || 0), 0),
   [deliveries]);
 
+  const amountCalc = useMemo(() => {
+    const r = Number(rate);
+    if (!totalQty || !r) return null;
+    const baseAmount = totalQty * r;
+    const gstAmount = (baseAmount * gstRate) / 100;
+    const tcsAmount = applyTcs ? ((baseAmount + gstAmount) * 1) / 100 : 0;
+    return { baseAmount, gstAmount, tcsAmount, grandTotal: +(baseAmount + gstAmount + tcsAmount).toFixed(2) };
+  }, [totalQty, rate, gstRate, applyTcs]);
+
   const finalDelivery = useMemo(() =>
     deliveries.find(d => d.isFinal) || deliveries[deliveries.length - 1],
   [deliveries]);
@@ -220,33 +207,46 @@ export function EditOutwardModal({
         dateDelivered,
         deliveries,
         rate: rate ? Number(rate) : null,
+        gstRate: rate ? gstRate : 0,
+        tcsApplied: rate ? applyTcs : false,
+        totalAmount: rate && amountCalc ? amountCalc.grandTotal : null,
         weightPerNos: weightPerNos ? Number(weightPerNos) : null,
         rcCount: rcCount ? Number(rcCount) : null,
         fcCount: fcCount ? Number(fcCount) : null,
       });
 
-      // ── MCR Bidirectional Sync ─────────────────────────────────────────────
-      if (selectedMcrLot) {
+      // ── MCR Bidirectional Sync (auto-matches by Lot Number even if MCR panel wasn't opened!) ──
+      const cleanLot = lotNumber.trim().toUpperCase();
+      const targetMcrLot = selectedMcrLot || (cleanLot
+        ? allMcrLots.find(l => (l.lotNo || '').trim().toUpperCase() === cleanLot)
+        : undefined);
+
+      if (targetMcrLot) {
         const mcrUpdates: Record<string, string> = {};
-        
-        // MCR Delivery Date: push ALL dates comma separated
         const mcrDatesStr = deliveries.filter(d => d.date).map(d => isoToMcrDate(d.date)).join(', ');
-        if (!selectedMcrLot.deliveryDate && mcrDatesStr)
+
+        // Always sync the updated outward delivery dates back to MCR
+        if (mcrDatesStr && mcrDatesStr !== targetMcrLot.deliveryDate) {
           mcrUpdates.deliveryDate = mcrDatesStr;
-          
-        if (!selectedMcrLot.purchaser && firmName)
-          mcrUpdates.purchaser = firmName;
-        if (!selectedMcrLot.lotNo && lotNumber)
-          mcrUpdates.lotNo = lotNumber;
-        if (!selectedMcrLot.eAuctionDate && dateSold)
+        }
+        if (firmName && (!targetMcrLot.purchaser || selectedMcrLot)) {
+          if (targetMcrLot.section === 'wta') mcrUpdates.transporter = firmName;
+          else mcrUpdates.purchaser = firmName;
+        }
+        if (!targetMcrLot.lotNo && lotNumber) mcrUpdates.lotNo = lotNumber;
+        if (!targetMcrLot.eAuctionDate && dateSold && targetMcrLot.section !== 'wta') {
           mcrUpdates.eAuctionDate = isoToMcrDate(dateSold);
-        
-        if (Object.keys(mcrUpdates).length > 0) {
-          if (selectedMcrLot.id.startsWith('new_')) {
-            await mcrExtraUpdate(selectedMcrLot.section || 'lot', selectedMcrLot.id, mcrUpdates);
-          } else {
-            await mcrEditSave(selectedMcrLot.section || 'lot', selectedMcrLot.id, mcrUpdates);
+        }
+        if (rate) {
+          mcrUpdates.rate = String(rate);
+          if (totalQty > 0) {
+            mcrUpdates.saleValue = (totalQty * Number(rate)).toFixed(2);
           }
+        }
+
+        if (Object.keys(mcrUpdates).length > 0) {
+          const isExtra = !!targetMcrLot._isNew || targetMcrLot.id.startsWith('new_');
+          await syncMcrRow(targetMcrLot.section || 'lot', targetMcrLot.id, isExtra, mcrUpdates);
         }
       }
 
@@ -540,6 +540,40 @@ export function EditOutwardModal({
                   <span className="material-symbols-outlined text-[20px]">currency_rupee</span>
                 </div>
               </div>
+
+              {rate && Number(rate) > 0 && (
+                <div className="col-span-1 md:col-span-2 bg-emerald-50/70 border border-emerald-200 rounded-xl p-3.5 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-xs font-bold text-emerald-800 mr-1">GST:</span>
+                      {GST_RATES.map(g => (
+                        <button
+                          key={g}
+                          type="button"
+                          onClick={() => setGstRate(g)}
+                          className={`px-2 py-0.5 rounded-md text-xs font-bold border transition-all ${
+                            gstRate === g ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-white text-emerald-700 border-emerald-200'
+                          }`}
+                        >
+                          {g}%
+                        </button>
+                      ))}
+                    </div>
+                    <label className="flex items-center gap-1.5 text-xs font-semibold text-emerald-800 cursor-pointer">
+                      <input type="checkbox" checked={applyTcs} onChange={e => setApplyTcs(e.target.checked)} className="rounded text-emerald-600" />
+                      + 1% TCS (u/s 206C)
+                    </label>
+                  </div>
+                  {amountCalc && (
+                    <div className="flex flex-wrap items-center justify-between text-xs text-emerald-800 pt-1 border-t border-emerald-200/70">
+                      <span>Base: ₹{amountCalc.baseAmount.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</span>
+                      {gstRate > 0 && <span>GST: ₹{amountCalc.gstAmount.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</span>}
+                      {applyTcs && <span>TCS: ₹{amountCalc.tcsAmount.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</span>}
+                      <span className="font-bold text-emerald-900">Grand Total: ₹{amountCalc.grandTotal.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</span>
+                    </div>
+                  )}
+                </div>
+              )}
 
               {selectedUnitName === 'Nos' && (
                 <div className="space-y-2 relative pt-2">

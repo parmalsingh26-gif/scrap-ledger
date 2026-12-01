@@ -173,7 +173,7 @@ export function QRScannerModal({ onScanSuccess, onClose }: QRScannerModalProps) 
           {/* Keep scanner container mounted (hidden when scanned/error) so Dobara Scan never fails */}
           <div style={{ display: !scanned && !error ? 'flex' : 'none', flexDirection: 'column', gap: '16px' }}>
               {/* Scanner box */}
-              <div style={{ position: 'relative', borderRadius: '16px', overflow: 'hidden', background: '#000' }}>
+              <div style={{ position: 'relative', borderRadius: '16px', overflow: 'hidden', background: '#000', minHeight: '260px' }}>
                 <div id={containerId} style={{ width: '100%' }} />
                 {isStarting && (
                   <div style={{

@@ -6,7 +6,7 @@ const router = express.Router();
 // GET all extras for a section
 router.get('/:section/extras', async (req, res) => {
   try {
-    const docs = await McrExtra.find({ section: req.params.section }, '-_id -__v').sort('createdAt');
+    const docs = await McrExtra.find({ section: req.params.section }, '-_id -__v').sort('createdAt').lean();
     res.json(docs.map(d => ({ ...d.data, id: d.rowId, _isNew: true })));
   } catch (err) {
     console.error('MCR extras GET error:', err);
@@ -14,17 +14,21 @@ router.get('/:section/extras', async (req, res) => {
   }
 });
 
-// POST — add or update an extra row
+// POST — add or merge-update an extra row atomically
 router.post('/:section/extras', async (req, res) => {
   try {
     const { rowId, data } = req.body;
     if (!rowId) return res.status(400).json({ error: 'rowId required' });
+    const existing = await McrExtra.findOne({ section: req.params.section, rowId }).lean();
+    const mergedData = { ...(existing?.data || {}), ...(data || {}) };
+    delete mergedData._isNew;
+
     await McrExtra.findOneAndUpdate(
       { section: req.params.section, rowId },
-      { section: req.params.section, rowId, data, updatedAt: new Date() },
+      { $set: { section: req.params.section, rowId, data: mergedData, updatedAt: new Date() } },
       { upsert: true, returnDocument: 'after' }
     );
-    res.json({ success: true });
+    res.json({ success: true, data: mergedData });
   } catch (err) {
     console.error('MCR extras POST error:', err);
     res.status(500).json({ error: 'Failed to save MCR extra' });
@@ -45,8 +49,7 @@ router.delete('/:section/extras/:rowId', async (req, res) => {
 // GET all edits for a section
 router.get('/:section/edits', async (req, res) => {
   try {
-    const docs = await McrEdit.find({ section: req.params.section }, '-_id -__v');
-    // Return as { rowId: editData } map
+    const docs = await McrEdit.find({ section: req.params.section }, '-_id -__v').lean();
     const result = {};
     docs.forEach(d => { result[d.rowId] = d.data; });
     res.json(result);
@@ -56,17 +59,20 @@ router.get('/:section/edits', async (req, res) => {
   }
 });
 
-// POST — save an edit for a base row
+// POST — atomically merge an edit for a base row (prevents partial syncs from overwriting prior fields)
 router.post('/:section/edits', async (req, res) => {
   try {
     const { rowId, data } = req.body;
     if (!rowId) return res.status(400).json({ error: 'rowId required' });
+    const existing = await McrEdit.findOne({ section: req.params.section, rowId }).lean();
+    const mergedData = { ...(existing?.data || {}), ...(data || {}) };
+
     await McrEdit.findOneAndUpdate(
       { section: req.params.section, rowId },
-      { section: req.params.section, rowId, data, updatedAt: new Date() },
+      { $set: { section: req.params.section, rowId, data: mergedData, updatedAt: new Date() } },
       { upsert: true, returnDocument: 'after' }
     );
-    res.json({ success: true });
+    res.json({ success: true, data: mergedData });
   } catch (err) {
     console.error('MCR edits POST error:', err);
     res.status(500).json({ error: 'Failed to save MCR edit' });
@@ -89,10 +95,10 @@ router.post('/migrate', async (req, res) => {
   try {
     const { sections } = req.body;
     let totalExtras = 0, totalEdits = 0;
-    
+
     for (const [section, sectionData] of Object.entries(sections || {})) {
       const { extras = [], edits = {} } = sectionData;
-      
+
       if (extras.length > 0) {
         const extraOps = extras.map(row => ({
           updateOne: {
@@ -104,7 +110,7 @@ router.post('/migrate', async (req, res) => {
         await McrExtra.bulkWrite(extraOps, { ordered: false });
         totalExtras += extras.length;
       }
-      
+
       const editEntries = Object.entries(edits);
       if (editEntries.length > 0) {
         const editOps = editEntries.map(([rowId, data]) => ({
@@ -118,7 +124,7 @@ router.post('/migrate', async (req, res) => {
         totalEdits += editEntries.length;
       }
     }
-    
+
     res.json({ success: true, totalExtras, totalEdits });
   } catch (err) {
     console.error('MCR migrate error:', err);

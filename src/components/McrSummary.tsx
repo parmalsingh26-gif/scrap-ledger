@@ -67,20 +67,24 @@ export function McrSummary() {
       setLoading(true);
       try {
         const sections = ['lot', 'coach', 'wta', 'mp'];
-        let allExtras: any[] = [];
-        let allEdits: Record<string, any> = {};
+        const results = await Promise.all(
+          sections.map(async sec => {
+            const [ext, edt] = await Promise.all([
+              mcrApi(`/mcr/${sec}/extras`).catch(() => []),
+              mcrApi(`/mcr/${sec}/edits`).catch(() => ({})),
+            ]);
+            return { sec, ext, edt };
+          })
+        );
 
-        for (const sec of sections) {
-          const [ext, edt] = await Promise.all([
-            mcrApi(`/mcr/${sec}/extras`).catch(() => []),
-            mcrApi(`/mcr/${sec}/edits`).catch(() => ({}))
-          ]);
-          allExtras = [...allExtras, ...ext.map((x: any) => ({ ...x, section: sec }))];
-          // Namespace edits by section:id to avoid cross-section ID collisions
+        const allExtras: any[] = [];
+        const allEdits: Record<string, any> = {};
+        results.forEach(({ sec, ext, edt }) => {
+          allExtras.push(...ext.map((x: any) => ({ ...x, section: sec })));
           Object.entries(edt || {}).forEach(([rid, val]) => {
             allEdits[`${sec}:${rid}`] = val;
           });
-        }
+        });
         setCloudData({ extras: allExtras, edits: allEdits });
       } catch (e) {
         console.error(e);
@@ -158,7 +162,7 @@ export function McrSummary() {
         {activeSubTab === 6 && <SectionView rows={allRows} />}
         {activeSubTab === 7 && <DateReportView rows={allRows} />}
         {activeSubTab === 8 && <TimelineView rows={allRows} />}
-        {activeSubTab === 9 && <SyncCheckView rows={allRows} />}
+        {activeSubTab === 9 && <SyncCheckView rows={allRows} onSynced={() => setRefreshKey(k => k + 1)} />}
       </div>
     </div>
   );
@@ -566,12 +570,21 @@ function TimelineView({ rows }: { rows: AnyRow[] }) {
   );
 }
 
-// 9. Sync Check 
-function SyncCheckView({ rows }: { rows: AnyRow[] }) {
+// 9. Sync Check & 1-Click Reconciliation
+function SyncCheckView({ rows, onSynced }: { rows: AnyRow[]; onSynced: () => void }) {
   const outwardEntries = useLiveQuery(() => db.outwardEntries.toArray()) || [];
-  
+  const [syncingId, setSyncingId] = useState<string | null>(null);
+  const [bulkSyncing, setBulkSyncing] = useState(false);
+
+  const isoToMcr = (iso?: string) => {
+    if (!iso) return '';
+    const [y, m, d] = iso.split('-');
+    return y && m && d ? `${d}/${m}/${y}` : iso;
+  };
+
   const report = useMemo(() => {
     const matchedMcr: AnyRow[] = [];
+    const needsMcrSync: { mcr: AnyRow; out: (typeof outwardEntries)[0] }[] = [];
     const unmatchedPendingMcr: AnyRow[] = [];
     const orphanedOutward: typeof outwardEntries = [];
 
@@ -584,46 +597,103 @@ function SyncCheckView({ rows }: { rows: AnyRow[] }) {
       }
     });
 
-    const outwardLots = new Set<string>();
-    
+    const outwardByLot = new Map<string, (typeof outwardEntries)[0]>();
     outwardEntries.forEach(out => {
       const outLot = (out.lotNumber || '').trim().toUpperCase();
-      outwardLots.add(outLot);
-      if (!mcrByLot.has(outLot)) {
+      if (outLot) {
+        outwardByLot.set(outLot, out);
+        if (!mcrByLot.has(outLot)) orphanedOutward.push(out);
+      } else {
         orphanedOutward.push(out);
       }
     });
 
     rows.forEach(r => {
       const lot = (r.lotNo || '').trim().toUpperCase();
-      if (lot && outwardLots.has(lot)) {
+      const matchedOut = lot ? outwardByLot.get(lot) : undefined;
+      if (matchedOut) {
         matchedMcr.push(r);
+        if (r.status === 'pending' && (matchedOut.dateDelivered || matchedOut.deliveries?.length)) {
+          needsMcrSync.push({ mcr: r, out: matchedOut });
+        }
       } else if (r.status === 'pending') {
         unmatchedPendingMcr.push(r);
       }
     });
 
-    return { matchedMcr, unmatchedPendingMcr, orphanedOutward };
+    return { matchedMcr, needsMcrSync, unmatchedPendingMcr, orphanedOutward };
   }, [rows, outwardEntries]);
+
+  const syncSingleToMcr = async (mcr: AnyRow, out: (typeof outwardEntries)[0]) => {
+    setSyncingId(mcr.id);
+    try {
+      const mcrDates = out.deliveries?.length
+        ? out.deliveries.filter(d => d.date).map(d => isoToMcr(d.date)).join(', ')
+        : isoToMcr(out.dateDelivered);
+      const updates: Record<string, string> = {};
+      if (mcrDates) updates.deliveryDate = mcrDates;
+      if (!mcr.purchaser && out.firmName) {
+        if (mcr.section === 'wta') updates.transporter = out.firmName;
+        else updates.purchaser = out.firmName;
+      }
+      if (!mcr.eAuctionDate && out.dateSold && mcr.section !== 'wta') updates.eAuctionDate = isoToMcr(out.dateSold);
+      if (out.rate && !(mcr as any).rate) {
+        updates.rate = String(out.rate);
+        if (out.quantity) updates.saleValue = (out.quantity * out.rate).toFixed(2);
+      }
+      const isExtra = !!mcr._isNew || mcr.id.startsWith('new_');
+      const endpoint = isExtra ? `${API_BASE}/mcr/${mcr.section}/extras` : `${API_BASE}/mcr/${mcr.section}/edits`;
+      await authFetch(endpoint, {
+        method: 'POST',
+        body: JSON.stringify({ rowId: mcr.id, data: updates }),
+      });
+      onSynced();
+    } catch (e) {
+      console.error('Sync to MCR failed:', e);
+    } finally {
+      setSyncingId(null);
+    }
+  };
+
+  const syncAllToMcr = async () => {
+    setBulkSyncing(true);
+    try {
+      for (const item of report.needsMcrSync) {
+        await syncSingleToMcr(item.mcr, item.out);
+      }
+      onSynced();
+    } finally {
+      setBulkSyncing(false);
+    }
+  };
 
   return (
     <div className="space-y-6 animate-fade-in">
       <div className="bg-indigo-50 border border-indigo-200 rounded-xl p-4 flex items-start gap-3">
         <span className="material-symbols-outlined text-indigo-500 text-[24px]">sync_problem</span>
-        <div>
+        <div className="flex-1">
           <h3 className="font-bold text-indigo-900 text-sm">MCR vs Outward Sync Report</h3>
           <p className="text-xs text-indigo-700 mt-1">
-            Yeh report check karti hai ki aapke local outward entries MCR se match ho rahi hain ya nahi.
-            <strong> Note:</strong> Yeh sirf Lot Number ke base pe match karta hai.
+            Yeh report check karti hai ki aapke outward entries aur MCR lots aapas me synced hain ya nahi (Lot Number matching).
           </p>
         </div>
+        {report.needsMcrSync.length > 0 && (
+          <button
+            onClick={syncAllToMcr}
+            disabled={bulkSyncing}
+            className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-indigo-600 text-white text-xs font-bold shadow hover:bg-indigo-700 transition-colors disabled:opacity-50 whitespace-nowrap"
+          >
+            <span className="material-symbols-outlined text-[15px]">{bulkSyncing ? 'progress_activity' : 'sync'}</span>
+            {bulkSyncing ? 'Syncing...' : `Sync All (${report.needsMcrSync.length})`}
+          </button>
+        )}
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-4 shadow-sm">
           <h4 className="font-bold text-emerald-800 text-sm mb-1">✅ Synced MCR Lots</h4>
           <div className="text-2xl font-black font-data-mono text-emerald-600 mb-2">{report.matchedMcr.length}</div>
-          <p className="text-[10px] text-emerald-700">MCR entries jo outward mein found hain</p>
+          <p className="text-[10px] text-emerald-700">MCR entries jo outward mein found hain ({report.needsMcrSync.length} MCR delivery update pending)</p>
         </div>
         <div className="bg-amber-50 border border-amber-200 rounded-xl p-4 shadow-sm">
           <h4 className="font-bold text-amber-800 text-sm mb-1">⚠️ Unmatched Pending MCR</h4>
@@ -636,6 +706,31 @@ function SyncCheckView({ rows }: { rows: AnyRow[] }) {
           <p className="text-[10px] text-red-700">Outward hai, par MCR mein lot number nahi mila</p>
         </div>
       </div>
+
+      {report.needsMcrSync.length > 0 && (
+        <div className="border border-indigo-200 rounded-xl shadow-sm bg-white overflow-hidden">
+          <div className="bg-indigo-50 px-4 py-3 border-b border-indigo-200 font-bold text-indigo-900 text-sm">
+            🔄 Outward Recorded — MCR Delivery Date Pending ({report.needsMcrSync.length})
+          </div>
+          <div className="max-h-64 overflow-y-auto p-2 space-y-2">
+            {report.needsMcrSync.map(({ mcr, out }) => (
+              <div key={mcr.id} className="text-xs flex justify-between items-center p-2.5 hover:bg-black/5 rounded-lg bg-surface-container">
+                <div>
+                  <span className="font-bold font-mono text-indigo-700">{mcr.lotNo}</span>
+                  <span className="ml-2 text-outline">{out.firmName} • Delivered: {out.dateDelivered}</span>
+                </div>
+                <button
+                  onClick={() => syncSingleToMcr(mcr, out)}
+                  disabled={syncingId === mcr.id}
+                  className="px-2.5 py-1 rounded-lg bg-indigo-600 text-white font-bold hover:bg-indigo-700 disabled:opacity-50"
+                >
+                  {syncingId === mcr.id ? 'Syncing...' : 'Sync to MCR'}
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {report.unmatchedPendingMcr.length > 0 && (
         <div className="border border-amber-200 rounded-xl shadow-sm bg-white overflow-hidden">

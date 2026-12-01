@@ -5,46 +5,18 @@ import { ProtectedView } from '../components/ProtectedView';
 import { QRScannerModal } from '../components/QRScannerModal';
 import { useNavigate } from 'react-router-dom';
 import { getMcrLots, useMcrLots } from './McrView';
-import { authFetch } from '../lib/apiClient';
+import { API_BASE, authFetch } from '../lib/apiClient';
 
-// ── MCR API helper // Utility for API calls inside OutwardEntry (can be replaced by db.ts later)
-const MCR_API_BASE = import.meta.env.PROD ? '/api' : 'http://localhost:5001/api';
-
-async function mcrEditSave(section: string, rowId: string, data: Record<string, string>) {
+// ── Atomic MCR Sync Helper (server merges fields atomically — single fast POST)
+async function syncMcrRow(section: string, rowId: string, isExtra: boolean, data: Record<string, string>) {
   try {
-    // Fetch existing edits to preserve fields (e.g. purchaser, deliveryDate) that were previously edited
-    const res = await authFetch(`${MCR_API_BASE}/mcr/${section}/edits`);
-    const allEdits = await res.json();
-    const existingEdits = allEdits[rowId] || {};
-
-    const mergedData = { ...existingEdits, ...data };
-
-    await authFetch(`${MCR_API_BASE}/mcr/${section}/edits`, {
+    const endpoint = isExtra ? `${API_BASE}/mcr/${section}/extras` : `${API_BASE}/mcr/${section}/edits`;
+    await authFetch(endpoint, {
       method: 'POST',
-      body: JSON.stringify({ rowId, data: mergedData }),
+      body: JSON.stringify({ rowId, data }),
     });
   } catch (e) {
     console.warn('[MCR Sync] Failed to update MCR:', e);
-  }
-}
-
-async function mcrExtraUpdate(section: string, rowId: string, data: Record<string, string>) {
-  try {
-    const res = await authFetch(`${MCR_API_BASE}/mcr/${section}/extras`);
-    const allExtras = await res.json();
-    const existingExtra = allExtras.find((r: any) => r.id === rowId || r.rowId === rowId);
-    
-    if (existingExtra) {
-      const mergedData = { ...existingExtra, ...data };
-      delete mergedData._isNew; // clean up client-only flag before saving
-
-      await authFetch(`${MCR_API_BASE}/mcr/${section}/extras`, {
-        method: 'POST',
-        body: JSON.stringify({ rowId, data: mergedData }),
-      });
-    }
-  } catch (e) {
-    console.warn('[MCR Sync] Failed to update MCR extra:', e);
   }
 }
 
@@ -108,8 +80,8 @@ export function OutwardEntry() {
   const [selectedMcrLot, setSelectedMcrLot] = useState<ReturnType<typeof getMcrLots>[0] | null>(null);
   const [mcrSearchFocused, setMcrSearchFocused] = useState(false);
 
-  // Load all MCR lots (this now fetches edits/extras from the backend)
-  const { lots: allMcrLots, loading: mcrLotsLoading } = useMcrLots();
+  // Load all MCR lots (fetches edits/extras across all 4 MCR sections)
+  const { lots: allMcrLots, loading: mcrLotsLoading, reload: reloadMcrLots } = useMcrLots();
 
   // Filter MCR suggestions based on search query
   const mcrSuggestions = useMemo(() => {
@@ -165,6 +137,32 @@ export function OutwardEntry() {
       if (parts.length === 3 && parts[2].length === 4) {
         const iso = `${parts[2]}-${parts[1].padStart(2, '0')}-${parts[0].padStart(2, '0')}`;
         if (!isNaN(Date.parse(iso))) setDateLotApplied(iso);
+      }
+    }
+
+    // Auto-fill Rate if available in MCR
+    if (lot.rate && !Number.isNaN(Number(lot.rate))) {
+      setRate(String(lot.rate));
+    }
+
+    // Auto-match Unit from MCR unit name if not yet chosen
+    if (lot.unit && units) {
+      const matchedUnit = units.find(u => u.name.toLowerCase() === String(lot.unit).trim().toLowerCase());
+      if (matchedUnit?.id) setUnitId(String(matchedUnit.id));
+    }
+
+    // Auto-match Material from Item Master if not yet chosen
+    if (!selectedItemId && lot.material && items) {
+      const mLow = lot.material.toLowerCase();
+      const matchedItem = items.find(
+        it => it.name.toLowerCase() === mLow || mLow.includes(it.name.toLowerCase())
+      );
+      if (matchedItem?.id) {
+        setSelectedItemId(String(matchedItem.id));
+        if (matchedItem.hsnCode) {
+          setHsnCode(matchedItem.hsnCode);
+          setHsnAutoFilled(true);
+        }
       }
     }
   };
@@ -381,40 +379,50 @@ export function OutwardEntry() {
 
       await db.outwardEntries.add(entryData);
 
-      // ── MCR Bidirectional Sync ─────────────────────────────────────────────
-      // Jab MCR lot select tha, to MCR ke BLANK fields outward entry ke data se fill karo
-      // (sirf blank fields — jo already bhara hai wo override nahi hoga)
-      if (selectedMcrLot) {
+      // ── MCR Bidirectional Sync (works for selected, typed, OR QR-scanned MCR lots!) ──
+      const cleanLot = lotNumber.trim().toUpperCase();
+      const targetMcrLot = selectedMcrLot || (cleanLot
+        ? allMcrLots.find(l => (l.lotNo || '').trim().toUpperCase() === cleanLot)
+        : undefined);
+
+      if (targetMcrLot) {
         const mcrUpdates: Record<string, string> = {};
-        
-        // MCR Delivery Date: push ALL dates comma separated
         const mcrDatesStr = deliveries.filter(d => d.date).map(d => isoToMcrDate(d.date)).join(', ');
-        if (!selectedMcrLot.deliveryDate && mcrDatesStr)
-          mcrUpdates.deliveryDate = mcrDatesStr;
-          
-        if (!selectedMcrLot.purchaser && firmName)
-          mcrUpdates.purchaser = firmName;
-        if (!selectedMcrLot.lotNo && lotNumber)
-          mcrUpdates.lotNo = lotNumber;
-        if (!selectedMcrLot.eAuctionDate && dateSold)
+
+        // Merge delivery dates cleanly (append new delivery dates if partial deliveries already exist)
+        if (mcrDatesStr) {
+          if (!targetMcrLot.deliveryDate) {
+            mcrUpdates.deliveryDate = mcrDatesStr;
+          } else {
+            const existingDates = targetMcrLot.deliveryDate.split(',').map(s => s.trim()).filter(Boolean);
+            const newDates = mcrDatesStr.split(',').map(s => s.trim()).filter(Boolean);
+            const combinedDates = Array.from(new Set([...existingDates, ...newDates])).join(', ');
+            if (combinedDates !== targetMcrLot.deliveryDate) {
+              mcrUpdates.deliveryDate = combinedDates;
+            }
+          }
+        }
+
+        if (!targetMcrLot.purchaser && firmName) {
+          if (targetMcrLot.section === 'wta') mcrUpdates.transporter = firmName;
+          else mcrUpdates.purchaser = firmName;
+        }
+        if (!targetMcrLot.lotNo && lotNumber) mcrUpdates.lotNo = lotNumber;
+        if (!targetMcrLot.eAuctionDate && dateSold && targetMcrLot.section !== 'wta') {
           mcrUpdates.eAuctionDate = isoToMcrDate(dateSold);
-        
-        if (!selectedMcrLot.rate && rate)
-          mcrUpdates.rate = String(rate);
-        
+        }
+        if (!targetMcrLot.rate && rate) mcrUpdates.rate = String(rate);
+
         const qty = totalQtyFromDeliveries;
         const r = Number(rate);
-        if (qty && r) {
-          const totalValue = (qty * r).toFixed(2);
-          if (!selectedMcrLot.saleValue) mcrUpdates.saleValue = totalValue;
+        if (qty && r && !targetMcrLot.saleValue) {
+          mcrUpdates.saleValue = (qty * r).toFixed(2);
         }
-        
+
         if (Object.keys(mcrUpdates).length > 0) {
-          if (selectedMcrLot.id.startsWith('new_')) {
-            await mcrExtraUpdate(selectedMcrLot.section || 'lot', selectedMcrLot.id, mcrUpdates);
-          } else {
-            await mcrEditSave(selectedMcrLot.section || 'lot', selectedMcrLot.id, mcrUpdates);
-          }
+          const isExtra = !!targetMcrLot._isNew || targetMcrLot.id.startsWith('new_');
+          await syncMcrRow(targetMcrLot.section || 'lot', targetMcrLot.id, isExtra, mcrUpdates);
+          reloadMcrLots();
         }
       }
       // ──────────────────────────────────────────────────────────────────────
@@ -426,7 +434,7 @@ export function OutwardEntry() {
       }
 
       const hsnMsg = selectedItemObj && selectedItemObj.hsnCode !== hsnCode ? ' HSN bhi save ho gaya!' : '';
-      const mcrSyncMsg = selectedMcrLot ? ' MCR bhi update ho gaya!' : '';
+      const mcrSyncMsg = targetMcrLot ? ' MCR bhi sync ho gaya!' : '';
       setStatus({ type: 'success', msg: `✅ Outward entry recorded successfully!${hsnMsg}${mcrSyncMsg}` });
 
       setSelectedItemId(''); setLotNumber(''); setHsnCode(''); setHsnAutoFilled(false);
