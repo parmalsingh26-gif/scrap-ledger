@@ -1,6 +1,24 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { Chart, registerables } from 'chart.js';
 import { db, useLiveQuery } from '../db/db';
+import ExcelJS from 'exceljs';
+import jsPDF from 'jspdf';
+import autoTable from 'jspdf-autotable';
+import {
+  THEME,
+  todaySlug,
+  xlFill,
+  addExcelBanner,
+  addExcelKpiStrip,
+  styleExcelHeaderRow,
+  styleExcelDataRow,
+  styleExcelTotalRow,
+  configureExcelPrint,
+  downloadWorkbook,
+  drawPdfHeader,
+  drawPdfKpiCards,
+  stampPdfFooters,
+} from '../utils/exportTheme';
 
 Chart.register(...registerables);
 
@@ -11,9 +29,12 @@ const DENSITY: Record<string, number> = {
   'L':   0.85,
 };
 
-function convertToMT(qty: number, unit: string): number | null {
+function convertToMT(qty: number, unit: string, weightPerNos?: number): number | null {
   if (unit === 'MT') return qty;
   if (unit === 'Kg' || unit === 'KG') return qty / 1000;
+  if (unit === 'Nos' && weightPerNos && weightPerNos > 0) {
+    return (qty * weightPerNos) / 1000;
+  }
   const density = DENSITY[unit.toUpperCase()];
   if (density) return (qty * density) / 1000;
   return null;
@@ -174,7 +195,7 @@ export function TotalScrapPosition() {
         iEntries.forEach(e => {
           const uName = unitMap.get(e.unitId) || 'Unknown';
           inwardByUnit[uName] = (inwardByUnit[uName] || 0) + e.quantity;
-          const asMT = convertToMT(e.quantity, uName);
+          const asMT = convertToMT(e.quantity, uName, e.weightPerNos);
           if (asMT !== null) inwardMT += asMT;
           if (uName === 'Nos') { hasNos = true; nosInward += e.quantity; }
         });
@@ -182,7 +203,7 @@ export function TotalScrapPosition() {
         oEntries.forEach(e => {
           const uName = unitMap.get(e.unitId) || 'Unknown';
           outwardByUnit[uName] = (outwardByUnit[uName] || 0) + e.quantity;
-          const asMT = convertToMT(e.quantity, uName);
+          const asMT = convertToMT(e.quantity, uName, e.weightPerNos);
           if (asMT !== null) outwardMT += asMT;
           if (uName === 'Nos') { nosOutward += e.quantity; }
         });
@@ -246,7 +267,7 @@ export function TotalScrapPosition() {
       iEntries.forEach(e => {
         const uName = unitMap.get(e.unitId) || 'Unknown';
         inwardByUnit[uName] = (inwardByUnit[uName] || 0) + e.quantity;
-        const asMT = convertToMT(e.quantity, uName);
+        const asMT = convertToMT(e.quantity, uName, e.weightPerNos);
         if (asMT !== null) inwardMT += asMT;
       });
 
@@ -257,7 +278,7 @@ export function TotalScrapPosition() {
       oEntries.forEach(e => {
         const uName = unitMap.get(e.unitId) || 'Unknown';
         outwardByUnit[uName] = (outwardByUnit[uName] || 0) + e.quantity;
-        const asMT = convertToMT(e.quantity, uName);
+        const asMT = convertToMT(e.quantity, uName, e.weightPerNos);
         if (asMT !== null) outwardMT += asMT;
       });
 
@@ -373,7 +394,11 @@ export function TotalScrapPosition() {
         }
       });
     }, 100);
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      Object.values(chartInstances.current).forEach((c: any) => c?.destroy?.());
+      chartInstances.current = {};
+    };
   }, [activeTab, categoryData, mkChart, selectedCatId]);
 
   // ── Filtered data ─────────────────────────────────────────────────────────
@@ -384,6 +409,251 @@ export function TotalScrapPosition() {
   const totalInMT = categoryData.reduce((a, d) => a + d.inwardMT, 0);
   const totalOutMT = categoryData.reduce((a, d) => a + d.outwardMT, 0);
   const totalNetMT = totalInMT - totalOutMT;
+
+  // ── Executive Excel Export (3 Sheets: Category, Monthly, Pending Audit) ───
+  const exportToExcel = async () => {
+    const wb = new ExcelJS.Workbook();
+
+    // Sheet 1: Category Overview
+    const ws1 = wb.addWorksheet('Category Overview', { views: [{ state: 'frozen', ySplit: 7 }] });
+    const cols1 = 6;
+    let r = addExcelBanner(
+      ws1,
+      'TOTAL SCRAP POSITION — CATEGORY ANALYTICS',
+      `Converted MT Summary across ${categoryData.length} Categories • Mixed-Unit Reconciliation`,
+      cols1
+    );
+    r = addExcelKpiStrip(ws1, r + 1, [
+      { label: 'Total Inward (MT)', value: Number(totalInMT.toFixed(3)), colorArgb: THEME.xl.blue, bgArgb: THEME.xl.zebra },
+      { label: 'Total Outward (MT)', value: Number(totalOutMT.toFixed(3)), colorArgb: THEME.xl.amber, bgArgb: THEME.xl.amberSoft },
+      { label: 'Net Balance (MT)', value: Number(totalNetMT.toFixed(3)), colorArgb: totalNetMT >= 0 ? THEME.xl.emerald : THEME.xl.rose, bgArgb: totalNetMT >= 0 ? THEME.xl.emeraldSoft : THEME.xl.roseSoft },
+      { label: 'Pending Audit', value: pendingEntries.length, colorArgb: pendingEntries.length > 0 ? THEME.xl.rose : THEME.xl.emerald, bgArgb: pendingEntries.length > 0 ? THEME.xl.roseSoft : THEME.xl.emeraldSoft },
+    ]);
+
+    const h1 = ws1.getRow(r);
+    h1.values = ['Category', 'Materials', 'Inward (MT)', 'Outward (MT)', 'Net Balance (MT)', 'Mixed-Unit Balance'];
+    styleExcelHeaderRow(h1, THEME.xl.navy, cols1);
+
+    const firstR1 = r + 1;
+    categoryData.forEach((d, idx) => {
+      const rIdx = firstR1 + idx;
+      const row = ws1.getRow(rIdx);
+      row.values = [d.cat.name, d.itemCount, d.inwardMT, d.outwardMT, { formula: `C${rIdx}-D${rIdx}` }, d.balStr];
+      styleExcelDataRow(row, idx, cols1, { centerCols: [2], rightCols: [3, 4, 5], boldCols: [1, 5] });
+      row.getCell(3).numFmt = '#,##0.000';
+      row.getCell(4).numFmt = '#,##0.000';
+      row.getCell(5).numFmt = '+#,##0.000;-#,##0.000;0.000';
+      row.getCell(5).fill = xlFill(d.netMT >= 0 ? THEME.xl.emeraldSoft : THEME.xl.roseSoft);
+      row.getCell(5).font = { name: 'Calibri', size: 10, bold: true, color: { argb: d.netMT >= 0 ? THEME.xl.emerald : THEME.xl.rose } };
+    });
+    if (categoryData.length > 0) {
+      const lastR1 = firstR1 + categoryData.length - 1;
+      const tot1 = ws1.getRow(lastR1 + 1);
+      tot1.values = [
+        'GRAND TOTAL',
+        { formula: `SUM(B${firstR1}:B${lastR1})` },
+        { formula: `SUM(C${firstR1}:C${lastR1})` },
+        { formula: `SUM(D${firstR1}:D${lastR1})` },
+        { formula: `SUM(E${firstR1}:E${lastR1})` },
+        '',
+      ];
+      styleExcelTotalRow(tot1, cols1, [3, 4, 5]);
+      tot1.getCell(3).numFmt = '#,##0.000';
+      tot1.getCell(4).numFmt = '#,##0.000';
+      tot1.getCell(5).numFmt = '+#,##0.000;-#,##0.000;0.000';
+    }
+    ws1.autoFilter = { from: { row: r, column: 1 }, to: { row: r + categoryData.length, column: cols1 } };
+    ws1.columns = [{ width: 28 }, { width: 12 }, { width: 16 }, { width: 16 }, { width: 18 }, { width: 34 }];
+    configureExcelPrint(ws1, 'landscape', r);
+
+    // Sheet 2: Monthly Summary
+    if (monthlyDataWithOverrides.length > 0) {
+      const ws2 = wb.addWorksheet('Monthly Summary', { views: [{ state: 'frozen', ySplit: 4 }] });
+      const cols2 = 7;
+      addExcelBanner(
+        ws2,
+        'MONTHLY SCRAP MOVEMENT (MT)',
+        `${monthlyDataWithOverrides.length} Months Tracked • Includes Manual Overrides where Applied`,
+        cols2,
+        THEME.xl.indigo
+      );
+      const h2 = ws2.getRow(4);
+      h2.values = ['Month', 'Inward Entries', 'Inward (MT)', 'Source', 'Outward Entries', 'Outward (MT)', 'Net Movement (MT)'];
+      styleExcelHeaderRow(h2, THEME.xl.indigo, cols2);
+
+      const firstR2 = 5;
+      monthlyDataWithOverrides.forEach((m, idx) => {
+        const rIdx = firstR2 + idx;
+        const row = ws2.getRow(rIdx);
+        row.values = [m.label, m.inwardCount, m.inwardMT, m.isOverridden ? 'Manual Override' : 'Auto', m.outwardCount, m.outwardMT, { formula: `C${rIdx}-F${rIdx}` }];
+        styleExcelDataRow(row, idx, cols2, { centerCols: [1, 2, 4, 5], rightCols: [3, 6, 7], boldCols: [1, 7] });
+        row.getCell(3).numFmt = '#,##0.000';
+        row.getCell(6).numFmt = '#,##0.000';
+        row.getCell(7).numFmt = '+#,##0.000;-#,##0.000;0.000';
+        if (m.isOverridden) {
+          row.getCell(4).fill = xlFill(THEME.xl.amberSoft);
+          row.getCell(4).font = { name: 'Calibri', size: 9, bold: true, color: { argb: THEME.xl.amber } };
+        }
+      });
+      const lastR2 = firstR2 + monthlyDataWithOverrides.length - 1;
+      const tot2 = ws2.getRow(lastR2 + 1);
+      tot2.values = [
+        'TOTAL',
+        { formula: `SUM(B${firstR2}:B${lastR2})` },
+        { formula: `SUM(C${firstR2}:C${lastR2})` },
+        '',
+        { formula: `SUM(E${firstR2}:E${lastR2})` },
+        { formula: `SUM(F${firstR2}:F${lastR2})` },
+        { formula: `SUM(G${firstR2}:G${lastR2})` },
+      ];
+      styleExcelTotalRow(tot2, cols2, [3, 6, 7]);
+      tot2.getCell(3).numFmt = '#,##0.000';
+      tot2.getCell(6).numFmt = '#,##0.000';
+      tot2.getCell(7).numFmt = '+#,##0.000;-#,##0.000;0.000';
+
+      ws2.autoFilter = { from: { row: 4, column: 1 }, to: { row: lastR2, column: cols2 } };
+      ws2.columns = [{ width: 14 }, { width: 15 }, { width: 16 }, { width: 18 }, { width: 15 }, { width: 16 }, { width: 18 }];
+      configureExcelPrint(ws2, 'landscape', 4);
+    }
+
+    // Sheet 3: Pending Audit
+    if (pendingEntries.length > 0) {
+      const ws3 = wb.addWorksheet('Pending Audit', { views: [{ state: 'frozen', ySplit: 4 }] });
+      const cols3 = 5;
+      addExcelBanner(
+        ws3,
+        'PENDING AUDIT — MISSING DETAILS',
+        `${pendingEntries.length} Entries Requiring Attention (Lot Applied Date / Weight per NOS)`,
+        cols3,
+        THEME.xl.amber
+      );
+      const h3 = ws3.getRow(4);
+      h3.values = ['#', 'Type', 'Date', 'Material', 'Pending Reason'];
+      styleExcelHeaderRow(h3, THEME.xl.amber, cols3);
+      pendingEntries.forEach((p, idx) => {
+        const row = ws3.getRow(5 + idx);
+        row.values = [idx + 1, p.type, p.date || '—', p.itemName, p.reason];
+        styleExcelDataRow(row, idx, cols3, { centerCols: [1, 2, 3], boldCols: [2, 4] });
+        row.getCell(2).fill = xlFill(p.type === 'OUTWARD' ? THEME.xl.roseSoft : THEME.xl.emeraldSoft);
+        row.getCell(2).font = { name: 'Calibri', size: 9.5, bold: true, color: { argb: p.type === 'OUTWARD' ? THEME.xl.rose : THEME.xl.emerald } };
+      });
+      ws3.autoFilter = { from: { row: 4, column: 1 }, to: { row: 4 + pendingEntries.length, column: cols3 } };
+      ws3.columns = [{ width: 7 }, { width: 14 }, { width: 15 }, { width: 32 }, { width: 36 }];
+      configureExcelPrint(ws3, 'portrait', 4);
+    }
+
+    await downloadWorkbook(wb, `Total_Scrap_Position_${todaySlug()}.xlsx`);
+  };
+
+  // ── Executive PDF Export ──────────────────────────────────────────────────
+  const exportToPDF = () => {
+    const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
+    const pw = doc.internal.pageSize.getWidth();
+
+    let y = drawPdfHeader(
+      doc,
+      'TOTAL SCRAP POSITION — ANALYTICS REPORT',
+      `Category-wise MT Summary, Monthly Movement & Audit Status • ${categoryData.length} Categories`,
+      'SCRAP POSITION'
+    );
+
+    y = drawPdfKpiCards(doc, y, [
+      { label: 'Total Inward (MT)', value: `${fmtNum(totalInMT, 3)} MT`, sub: 'Converted weight', accent: THEME.pdf.blue },
+      { label: 'Total Outward (MT)', value: `${fmtNum(totalOutMT, 3)} MT`, sub: 'Dispatched weight', accent: THEME.pdf.amber },
+      { label: 'Net Balance (MT)', value: `${fmtNum(totalNetMT, 3)} MT`, sub: totalNetMT >= 0 ? 'Positive stock' : 'Negative variance', accent: totalNetMT >= 0 ? THEME.pdf.emerald : THEME.pdf.rose },
+      { label: 'Pending Audit Items', value: String(pendingEntries.length), sub: 'Missing Lot Date / Wt per NOS', accent: pendingEntries.length > 0 ? THEME.pdf.rose : THEME.pdf.emerald },
+    ]);
+
+    // Section 1: Category Table
+    doc.setFillColor(...THEME.pdf.navyLight);
+    doc.roundedRect(12, y, pw - 24, 7, 1.5, 1.5, 'F');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(8.5);
+    doc.setTextColor(...THEME.pdf.white);
+    doc.text('CATEGORY-WISE SCRAP POSITION (MT & MIXED UNITS)', 16, y + 4.8);
+    y += 9.5;
+
+    autoTable(doc, {
+      startY: y,
+      margin: { left: 12, right: 12, bottom: 14 },
+      head: [['#', 'Category', 'Items', 'Inward (MT)', 'Outward (MT)', 'Net Balance (MT)', 'Mixed-Unit Balance']],
+      body: categoryData.map((d, i) => [
+        String(i + 1), d.cat.name, String(d.itemCount),
+        d.inwardMT.toFixed(3), d.outwardMT.toFixed(3),
+        `${d.netMT >= 0 ? '+' : ''}${d.netMT.toFixed(3)}`, d.balStr,
+      ]),
+      foot: [['', 'GRAND TOTAL', String(items?.length || 0), totalInMT.toFixed(3), totalOutMT.toFixed(3), `${totalNetMT >= 0 ? '+' : ''}${totalNetMT.toFixed(3)}`, '']],
+      styles: { fontSize: 8, cellPadding: 2.2, lineColor: THEME.pdf.slate200, lineWidth: 0.15, valign: 'middle' },
+      headStyles: { fillColor: THEME.pdf.navy, textColor: THEME.pdf.white, fontStyle: 'bold', halign: 'center' },
+      footStyles: { fillColor: THEME.pdf.totalBg, textColor: THEME.pdf.navy, fontStyle: 'bold', halign: 'right' },
+      alternateRowStyles: { fillColor: THEME.pdf.zebra },
+      columnStyles: {
+        0: { halign: 'center', cellWidth: 10 },
+        1: { fontStyle: 'bold', cellWidth: 52 },
+        2: { halign: 'center', cellWidth: 18 },
+        3: { halign: 'right', cellWidth: 32 },
+        4: { halign: 'right', cellWidth: 32 },
+        5: { halign: 'right', fontStyle: 'bold', cellWidth: 34 },
+        6: { cellWidth: 94 },
+      },
+      didParseCell: (hookData) => {
+        if (hookData.section === 'body' && hookData.column.index === 5) {
+          const val = String(hookData.cell.raw || '');
+          const isNeg = val.startsWith('-');
+          hookData.cell.styles.fillColor = isNeg ? THEME.pdf.roseBg : THEME.pdf.emeraldBg;
+          hookData.cell.styles.textColor = isNeg ? THEME.pdf.rose : THEME.pdf.emerald;
+        }
+      },
+    });
+    y = ((doc as any).lastAutoTable?.finalY || y) + 7;
+
+    // Section 2: Monthly Summary
+    if (monthlyDataWithOverrides.length > 0) {
+      if (y > doc.internal.pageSize.getHeight() - 48) {
+        doc.addPage();
+        y = 14;
+      }
+      doc.setFillColor(...THEME.pdf.indigo);
+      doc.roundedRect(12, y, pw - 24, 7, 1.5, 1.5, 'F');
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(8.5);
+      doc.setTextColor(...THEME.pdf.white);
+      doc.text('MONTH-WISE INWARD VS OUTWARD MOVEMENT (MT)', 16, y + 4.8);
+      y += 9.5;
+
+      const mInTot = monthlyDataWithOverrides.reduce((s, m) => s + m.inwardMT, 0);
+      const mOutTot = monthlyDataWithOverrides.reduce((s, m) => s + m.outwardMT, 0);
+      const mNetTot = mInTot - mOutTot;
+
+      autoTable(doc, {
+        startY: y,
+        margin: { left: 12, right: 12, bottom: 14 },
+        head: [['Month', 'Inward Entries', 'Inward (MT)', 'Source', 'Outward Entries', 'Outward (MT)', 'Net Movement (MT)']],
+        body: monthlyDataWithOverrides.map(m => [
+          m.label, String(m.inwardCount), m.inwardMT.toFixed(3),
+          m.isOverridden ? 'Override' : 'Auto', String(m.outwardCount), m.outwardMT.toFixed(3),
+          `${m.netMT >= 0 ? '+' : ''}${m.netMT.toFixed(3)}`,
+        ]),
+        foot: [['TOTAL', '', mInTot.toFixed(3), '', '', mOutTot.toFixed(3), `${mNetTot >= 0 ? '+' : ''}${mNetTot.toFixed(3)}`]],
+        styles: { fontSize: 7.8, cellPadding: 2, lineColor: THEME.pdf.slate200, lineWidth: 0.15, valign: 'middle' },
+        headStyles: { fillColor: THEME.pdf.navy, textColor: THEME.pdf.white, fontStyle: 'bold', halign: 'center' },
+        footStyles: { fillColor: THEME.pdf.totalBg, textColor: THEME.pdf.navy, fontStyle: 'bold', halign: 'right' },
+        alternateRowStyles: { fillColor: THEME.pdf.zebra },
+        columnStyles: {
+          0: { halign: 'center', fontStyle: 'bold' },
+          1: { halign: 'center' },
+          2: { halign: 'right' },
+          3: { halign: 'center' },
+          4: { halign: 'center' },
+          5: { halign: 'right' },
+          6: { halign: 'right', fontStyle: 'bold' },
+        },
+      });
+    }
+
+    stampPdfFooters(doc, 'Total Scrap Position • Bhavnagar Workshop (Indian Railways)');
+    doc.save(`Total_Scrap_Position_${todaySlug()}.pdf`);
+  };
 
   if (!items || !categories || !units || !inwardEntries || !outwardEntries) {
     return (
@@ -406,15 +676,31 @@ export function TotalScrapPosition() {
             Category-wise live analytics • Mixed-unit handling • Unit converter
           </p>
         </div>
-        {pendingEntries.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2">
+          {pendingEntries.length > 0 && (
+            <button
+              onClick={() => setActiveTab('pending')}
+              className="flex items-center gap-1.5 px-3 py-2 bg-amber-50 border border-amber-300 rounded-xl text-amber-700 text-sm font-medium hover:bg-amber-100 transition-colors"
+            >
+              <span className="material-symbols-outlined text-[16px]">warning</span>
+              {pendingEntries.length} Pending
+            </button>
+          )}
           <button
-            onClick={() => setActiveTab('pending')}
-            className="flex items-center gap-1.5 px-3 py-1.5 bg-amber-50 border border-amber-300 rounded-xl text-amber-700 text-sm font-medium hover:bg-amber-100 transition-colors"
+            onClick={exportToExcel}
+            className="flex items-center gap-1.5 px-3 py-2 bg-gradient-to-r from-emerald-500 to-emerald-600 text-white rounded-xl text-sm font-semibold shadow-sm hover:shadow-md transition-all"
           >
-            <span className="material-symbols-outlined text-[16px]">warning</span>
-            {pendingEntries.length} Pending Details
+            <span className="material-symbols-outlined text-[16px]">table_view</span>
+            Excel
           </button>
-        )}
+          <button
+            onClick={exportToPDF}
+            className="flex items-center gap-1.5 px-3 py-2 bg-gradient-to-r from-rose-500 to-rose-600 text-white rounded-xl text-sm font-semibold shadow-sm hover:shadow-md transition-all"
+          >
+            <span className="material-symbols-outlined text-[16px]">picture_as_pdf</span>
+            PDF
+          </button>
+        </div>
       </div>
 
       {/* Top KPI cards */}

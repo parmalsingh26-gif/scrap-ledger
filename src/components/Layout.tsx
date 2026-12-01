@@ -1,9 +1,10 @@
-import React, { useState } from 'react';
-import { Link, useLocation } from 'react-router-dom';
+import React, { useState, useMemo } from 'react';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { cn } from '../lib/utils';
 import type { ReactNode } from 'react';
 import { GlobalSearch } from './GlobalSearch';
 import { useAuth } from './AuthProvider';
+import { db, useLiveQuery } from '../db/db';
 
 const navItems = [
   { name: 'Dashboard', path: '/', icon: 'dashboard' },
@@ -23,16 +24,64 @@ const navItems = [
 
 export function Layout({ children }: { children: ReactNode }) {
   const location = useLocation();
+  const navigate = useNavigate();
   const { isAdmin, logout, login, logoutApp } = useAuth();
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
   const [isDesktopSidebarOpen, setIsDesktopSidebarOpen] = useState(true);
+  const [showNotifPanel, setShowNotifPanel] = useState(false);
+
+  // Live alerts derived from warm deduplicated cache (zero extra network overhead)
+  const items = useLiveQuery(() => db.items.toArray());
+  const units = useLiveQuery(() => db.units.toArray());
+  const inwardEntries = useLiveQuery(() => db.inwardEntries.toArray());
+  const outwardEntries = useLiveQuery(() => db.outwardEntries.toArray());
+
+  const alerts = useMemo(() => {
+    const list: { id: string; tone: 'error' | 'warn'; title: string; sub: string; to: string }[] = [];
+    if (outwardEntries) {
+      const pendingLot = outwardEntries.filter(e => !e.dateLotApplied);
+      if (pendingLot.length > 0) {
+        list.push({
+          id: 'pending-lot',
+          tone: 'warn',
+          title: `${pendingLot.length} Pending Lot Applied`,
+          sub: 'Outward entries missing Lot Applied date',
+          to: '/history?filter=pending'
+        });
+      }
+    }
+    if (items && inwardEntries && outwardEntries && units) {
+      const unitMap = new Map(units.map(u => [u.id, u.name]));
+      let negCount = 0;
+      items.forEach(item => {
+        const inByU: Record<number, number> = {};
+        const outByU: Record<number, number> = {};
+        inwardEntries.filter(e => e.itemId === item.id).forEach(e => { inByU[e.unitId] = (inByU[e.unitId] || 0) + e.quantity; });
+        outwardEntries.filter(e => e.itemId === item.id).forEach(e => { outByU[e.unitId] = (outByU[e.unitId] || 0) + e.quantity; });
+        Object.keys(outByU).forEach(uid => {
+          const u = Number(uid);
+          if (inByU[u] !== undefined && inByU[u] - outByU[u] < 0) negCount++;
+        });
+      });
+      if (negCount > 0) {
+        list.push({
+          id: 'neg-stock',
+          tone: 'error',
+          title: `${negCount} Negative Stock Alert${negCount > 1 ? 's' : ''}`,
+          sub: `Outward exceeds Inward (${unitMap.size} units tracked)`,
+          to: '/'
+        });
+      }
+    }
+    return list;
+  }, [items, units, inwardEntries, outwardEntries]);
 
   const handleAuthToggle = (e: React.MouseEvent) => {
     e.preventDefault();
     if (isAdmin) {
       logout();
     } else {
-      const pin = prompt('Enter Admin PIN (Default: 1234):');
+      const pin = prompt('Enter Admin PIN:');
       if (pin) {
         if (!login(pin)) {
            alert('Incorrect PIN');
@@ -162,12 +211,54 @@ export function Layout({ children }: { children: ReactNode }) {
           <div className="hidden sm:block">
             <GlobalSearch />
           </div>
-          <button
-            className="text-on-surface-variant hover:text-primary transition-colors p-2 rounded-full hover:bg-white/50 opacity-50 cursor-not-allowed"
-            title="Notifications (coming soon)"
-          >
-            <span className="material-symbols-outlined">notifications</span>
-          </button>
+          <div className="relative">
+            <button
+              onClick={() => setShowNotifPanel(v => !v)}
+              className="relative text-on-surface-variant hover:text-primary transition-colors p-2 rounded-full hover:bg-white/50"
+              title="Live Alerts & Notifications"
+            >
+              <span className="material-symbols-outlined">notifications</span>
+              {alerts.length > 0 && (
+                <span className="absolute top-1 right-1 w-4 h-4 rounded-full bg-red-500 text-white text-[9px] font-bold flex items-center justify-center">
+                  {alerts.length}
+                </span>
+              )}
+            </button>
+            {showNotifPanel && (
+              <>
+                <div className="fixed inset-0 z-40" onClick={() => setShowNotifPanel(false)} />
+                <div className="absolute right-0 top-full mt-2 w-72 bg-white rounded-2xl shadow-2xl border border-gray-200 z-50 overflow-hidden">
+                  <div className="px-4 py-3 bg-slate-50 border-b border-gray-100 flex items-center justify-between">
+                    <span className="text-xs font-bold text-slate-700 uppercase tracking-wider">Live Alerts</span>
+                    <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-primary/10 text-primary">{alerts.length}</span>
+                  </div>
+                  <div className="max-h-72 overflow-y-auto divide-y divide-gray-100">
+                    {alerts.length === 0 ? (
+                      <div className="p-6 text-center text-xs text-gray-400">
+                        ✅ Sab kuch normal hai — koi urgent alert nahi!
+                      </div>
+                    ) : (
+                      alerts.map(a => (
+                        <button
+                          key={a.id}
+                          onClick={() => { setShowNotifPanel(false); navigate(a.to); }}
+                          className="w-full text-left px-4 py-3 hover:bg-slate-50 transition-colors flex items-start gap-2.5"
+                        >
+                          <span className={`material-symbols-outlined text-[18px] mt-0.5 ${a.tone === 'error' ? 'text-red-500' : 'text-amber-500'}`}>
+                            {a.tone === 'error' ? 'error' : 'warning'}
+                          </span>
+                          <div>
+                            <p className="text-xs font-bold text-slate-800">{a.title}</p>
+                            <p className="text-[11px] text-slate-500 mt-0.5">{a.sub}</p>
+                          </div>
+                        </button>
+                      ))
+                    )}
+                  </div>
+                </div>
+              </>
+            )}
+          </div>
           <div className="h-8 w-8 rounded-full bg-primary-container text-white flex items-center justify-center font-bold text-sm shadow-sm cursor-pointer" onClick={handleAuthToggle}>
             {isAdmin ? 'AD' : 'G'}
           </div>

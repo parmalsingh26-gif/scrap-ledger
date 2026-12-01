@@ -9,6 +9,19 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import type { ReactElement } from 'react';
 import { createPortal } from 'react-dom';
+import { db } from '../db/db';
+
+const HAS_NOTIFICATION_API = typeof window !== 'undefined' && 'Notification' in window;
+function getNextRecurDate(dateStr: string, recur: Task['recur']): string | null {
+  if (!dateStr || recur === 'none') return null;
+  const d = new Date(dateStr + 'T00:00:00');
+  if (Number.isNaN(d.getTime())) return null;
+  if (recur === 'daily') d.setDate(d.getDate() + 1);
+  else if (recur === 'weekly') d.setDate(d.getDate() + 7);
+  else if (recur === 'monthly') d.setMonth(d.getMonth() + 1);
+  const p = (n: number) => n.toString().padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
 
 // ===================== TYPES =====================
 export interface Subtask {
@@ -281,8 +294,41 @@ export function TaskPlanner() {
     return h < 12 ? 'Good Morning 🌅' : h < 17 ? 'Good Afternoon ☀️' : 'Good Evening 🌙';
   })();
 
-  // Save whenever tasks change
-  useEffect(() => { saveTasks(tasks); }, [tasks]);
+  const cloudReadyRef = useRef(false);
+  const taskSyncTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Load tasks from MongoDB Cloud on mount (auto-migrates local tasks if cloud is empty)
+  useEffect(() => {
+    (async () => {
+      try {
+        const cloud = await db.tasks.toArray();
+        if (Array.isArray(cloud) && cloud.length > 0) {
+          setTasks(cloud);
+          saveTasks(cloud);
+        } else {
+          const local = loadTasks();
+          if (local.length > 0) {
+            db.tasks.sync(local).catch(() => {});
+          }
+        }
+      } catch {
+        // Offline fallback — keep local tasks
+      } finally {
+        cloudReadyRef.current = true;
+      }
+    })();
+  }, []);
+
+  // Save to localStorage immediately + debounced MongoDB cloud sync
+  useEffect(() => {
+    saveTasks(tasks);
+    if (!cloudReadyRef.current) return;
+    if (taskSyncTimer.current) clearTimeout(taskSyncTimer.current);
+    taskSyncTimer.current = setTimeout(() => {
+      db.tasks.sync(tasks).catch(() => {});
+    }, 800);
+    return () => { if (taskSyncTimer.current) clearTimeout(taskSyncTimer.current); };
+  }, [tasks]);
 
   // Toast helper
   const showToast = useCallback((msg: string) => {
@@ -364,9 +410,30 @@ export function TaskPlanner() {
   function toggleComplete(id: string) {
     const task = tasks.find(t => t.id === id);
     const nowComplete = task ? !task.completed : false;
-    setTasks(prev => prev.map(t => t.id === id ? { ...t, completed: !t.completed } : t));
+    setTasks(prev => {
+      const updated = prev.map(t => t.id === id ? { ...t, completed: !t.completed } : t);
+      // Generate next occurrence automatically for recurring tasks
+      if (nowComplete && task && task.recur && task.recur !== 'none') {
+        const nextDate = getNextRecurDate(task.date, task.recur);
+        if (nextDate) {
+          const nextTask: Task = {
+            ...task,
+            id: uid(),
+            date: nextDate,
+            completed: false,
+            subtasks: (task.subtasks || []).map(s => ({ ...s, id: uid(), done: false })),
+            reminders: [],
+            createdAt: new Date().toISOString(),
+          };
+          updated.push(nextTask);
+        }
+      }
+      return updated;
+    });
     if (nowComplete) {
-      showToast('✅ Task complete! "Sab" tab mein dekhein');
+      showToast(task && task.recur !== 'none'
+        ? `✅ Task complete! Next ${task.recur} task auto-scheduled.`
+        : '✅ Task complete! "Sab" tab mein dekhein');
     }
   }
 
@@ -545,12 +612,12 @@ export function TaskPlanner() {
               className="kkh-icon-btn"
               title="Notification on karo"
               onClick={requestNotif}
-              style={Notification.permission !== 'granted' ? { color: '#F4A736' } : {}}
+              style={HAS_NOTIFICATION_API && Notification.permission !== 'granted' ? { color: '#F4A736' } : {}}
             >
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                 <path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>
               </svg>
-              {Notification.permission !== 'granted' && <span className="kkh-notif-dot" />}
+              {HAS_NOTIFICATION_API && Notification.permission !== 'granted' && <span className="kkh-notif-dot" />}
             </button>
             <button
               className="kkh-icon-btn"

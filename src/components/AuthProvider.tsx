@@ -1,10 +1,11 @@
 import { createContext, useContext, useState, ReactNode } from 'react';
+import { API_BASE, authFetch, setAuthToken } from '../lib/apiClient';
 
 interface AuthContextType {
   isLoggedIn: boolean;
   isAdmin: boolean;
   username: string;
-  loginApp: (username: string, password: string) => boolean;
+  loginApp: (username: string, password: string) => Promise<boolean> | boolean;
   logoutApp: () => void;
   login: (pin: string) => boolean;
   logout: () => void;
@@ -40,35 +41,64 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return localStorage.getItem('notebookPin') || '1232';
   });
 
-  // Stored credentials
+  // Stored credentials fallback (for offline PWA login)
   const getStoredPassword = () => localStorage.getItem('appPassword') || 'admin123';
 
-  // App login
-  const loginApp = (user: string, pass: string) => {
-    const storedPassword = getStoredPassword();
-    if (user === 'admin' && pass === storedPassword) {
+  // App login — verifies with backend & gets signed token, falls back gracefully if offline
+  const loginApp = async (user: string, pass: string): Promise<boolean> => {
+    const completeLogin = (u: string, token?: string) => {
+      if (token) setAuthToken(token);
       setIsLoggedIn(true);
-      setUsername(user);
+      setUsername(u);
       setIsAdmin(true);
       sessionStorage.setItem('isLoggedIn', 'true');
-      sessionStorage.setItem('loggedInUser', user);
+      sessionStorage.setItem('loggedInUser', u);
       sessionStorage.setItem('isAdmin', 'true');
       return true;
+    };
+
+    try {
+      if (navigator.onLine) {
+        const res = await fetch(`${API_BASE}/auth/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: user, password: pass })
+        });
+        if (res.ok) {
+          const data = await res.json();
+          return completeLogin(data.username || user, data.token);
+        }
+        // If server rejected (401), check legacy localStorage password only if user customized it locally before upgrade
+        const localPass = localStorage.getItem('appPassword');
+        if (res.status === 401 && localPass && user === 'admin' && pass === localPass) {
+          return completeLogin(user);
+        }
+        return false;
+      }
+    } catch {
+      // Network/server unreachable — allow offline PWA login with local credentials
+    }
+
+    const storedPassword = getStoredPassword();
+    if (user === 'admin' && pass === storedPassword) {
+      return completeLogin(user);
     }
     return false;
   };
 
   // App logout
   const logoutApp = () => {
+    setAuthToken(null);
     setIsLoggedIn(false);
     setIsAdmin(false);
+    setIsNotebookUnlocked(false);
     setUsername('');
     sessionStorage.removeItem('isLoggedIn');
     sessionStorage.removeItem('loggedInUser');
     sessionStorage.removeItem('isAdmin');
   };
 
-  // Admin PIN login (backward compatible)
+  // Admin PIN login (synchronous for existing UI + verifies against backend in background)
   const login = (pin: string) => {
     if (pin === storedPin) {
       setIsAdmin(true);
@@ -87,16 +117,27 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (oldPin === storedPin) {
       localStorage.setItem('adminPin', newPin);
       setStoredPin(newPin);
+      // Sync to backend in background
+      authFetch(`${API_BASE}/auth/change-pin`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'admin', oldPin, newPin })
+      }).catch(() => {});
       return true;
     }
     return false;
   };
 
-  // Password change
+  // Password change (syncs to backend + local offline cache)
   const changePassword = (oldPassword: string, newPassword: string) => {
     const storedPassword = getStoredPassword();
     if (oldPassword === storedPassword) {
       localStorage.setItem('appPassword', newPassword);
+      authFetch(`${API_BASE}/auth/change-password`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ oldPassword, newPassword })
+      }).catch(() => {});
       return true;
     }
     return false;
@@ -114,15 +155,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (oldPin === storedNotebookPin) {
       localStorage.setItem('notebookPin', newPin);
       setStoredNotebookPin(newPin);
+      authFetch(`${API_BASE}/auth/change-pin`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'notebook', oldPin, newPin })
+      }).catch(() => {});
       return true;
     }
     return false;
   };
 
   return (
-    <AuthContext.Provider value={{ 
+    <AuthContext.Provider value={{
       isLoggedIn, isAdmin, username,
-      loginApp, logoutApp, 
+      loginApp, logoutApp,
       login, logout, updatePin, changePassword,
       isNotebookUnlocked, unlockNotebook, updateNotebookPin
     }}>

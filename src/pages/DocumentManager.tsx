@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { authFetch } from '../lib/apiClient';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 interface Folder {
@@ -123,6 +124,7 @@ export function DocumentManager() {
   const [toast, setToast] = useState<{ msg: string; type: 'success' | 'error' } | null>(null);
   const [uploadingFileName, setUploadingFileName] = useState('');
   const [uploadMode, setUploadMode] = useState<'files' | 'folder'>('files');
+  const [docSearch, setDocSearch] = useState('');
   // Cache signed URLs for 50 min (they expire in 1 hour)
   const signedUrlCache = useRef<Map<string, { url: string; fetchedAt: number }>>(new Map());
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -135,7 +137,7 @@ export function DocumentManager() {
     if (cached && Date.now() - cached.fetchedAt < CACHE_MS) {
       return cached.url;
     }
-    const res = await fetch(`${API}/api/documents/${docId}/signed-url`);
+    const res = await authFetch(`${API}/api/documents/${docId}/signed-url`);
     if (!res.ok) return null;
     const { url } = await res.json();
     signedUrlCache.current.set(docId, { url, fetchedAt: Date.now() });
@@ -172,21 +174,21 @@ export function DocumentManager() {
 
   // ── Load folders ──────────────────────────────────────────────────────────
   const loadFolders = async () => {
-    const res = await fetch(`${API}/api/folders`);
+    const res = await authFetch(`${API}/api/folders`);
     if (res.ok) setFolders(await res.json());
   };
 
   // ── Load documents ────────────────────────────────────────────────────────
   const loadDocuments = useCallback(async (folder: string) => {
     setLoading(true);
-    const res = await fetch(`${API}/api/documents?folder=${encodeURIComponent(folder)}`);
+    const res = await authFetch(`${API}/api/documents?folder=${encodeURIComponent(folder)}`);
     if (res.ok) setDocuments(await res.json());
     setLoading(false);
   }, []);
 
   // ── Load storage usage ────────────────────────────────────────────────────
   const loadUsage = async () => {
-    const res = await fetch(`${API}/api/cloudinary/usage`);
+    const res = await authFetch(`${API}/api/cloudinary/usage`);
     if (res.ok) setUsage(await res.json());
   };
 
@@ -215,7 +217,7 @@ export function DocumentManager() {
       fd.append('folder', targetFolder);
       fd.append('uploadedBy', 'User');
 
-      const res = await fetch(`${API}/api/documents/upload`, { method: 'POST', body: fd });
+      const res = await authFetch(`${API}/api/documents/upload`, { method: 'POST', body: fd });
       if (res.ok) {
         uploaded++;
         setUploadProgress(Math.round((uploaded / files.length) * 100));
@@ -275,7 +277,7 @@ export function DocumentManager() {
       const fullPath = selectedFolder === 'root' ? relPath : `${selectedFolder}/${relPath}`;
 
       if (!createdFolderPaths.has(fullPath)) {
-        await fetch(`${API}/api/folders`, {
+        await authFetch(`${API}/api/folders`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ name, parent: parentFullPath })
@@ -301,7 +303,7 @@ export function DocumentManager() {
       fd.append('folder', targetFolder);
       fd.append('uploadedBy', 'User');
 
-      const res = await fetch(`${API}/api/documents/upload`, { method: 'POST', body: fd });
+      const res = await authFetch(`${API}/api/documents/upload`, { method: 'POST', body: fd });
       if (res.ok) {
         uploaded++;
         setUploadProgress(Math.round((uploaded / fileArray.length) * 100));
@@ -330,7 +332,7 @@ export function DocumentManager() {
 
   // ── Delete document ───────────────────────────────────────────────────────
   const handleDeleteDoc = async (id: string) => {
-    const res = await fetch(`${API}/api/documents/${id}`, { method: 'DELETE' });
+    const res = await authFetch(`${API}/api/documents/${id}`, { method: 'DELETE' });
     if (res.ok) {
       showToast('File delete ho gayi!');
       setDocuments(prev => prev.filter(d => d._id !== id));
@@ -343,7 +345,7 @@ export function DocumentManager() {
 
   // ── Delete folder ─────────────────────────────────────────────────────────
   const handleDeleteFolder = async (folder: Folder) => {
-    const res = await fetch(`${API}/api/folders/${folder._id}`, { method: 'DELETE' });
+    const res = await authFetch(`${API}/api/folders/${folder._id}`, { method: 'DELETE' });
     const data = await res.json();
     if (res.ok) {
       showToast(`Folder "${folder.name}" delete ho gaya!`);
@@ -357,7 +359,7 @@ export function DocumentManager() {
   // ── Create folder ─────────────────────────────────────────────────────────
   const handleCreateFolder = async () => {
     if (!newFolderName.trim()) return;
-    const res = await fetch(`${API}/api/folders`, {
+    const res = await authFetch(`${API}/api/folders`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name: newFolderName.trim(), parent: selectedFolder })
@@ -690,24 +692,36 @@ export function DocumentManager() {
 
           {/* Files */}
           <div>
-            <p className="text-xs font-bold text-outline uppercase tracking-widest mb-2">
-              Files ({documents.length})
-            </p>
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+              <p className="text-xs font-bold text-outline uppercase tracking-widest">
+                Files ({documents.filter(d => !docSearch.trim() || d.name.toLowerCase().includes(docSearch.toLowerCase())).length})
+              </p>
+              <div className="relative">
+                <span className="material-symbols-outlined text-[15px] text-outline absolute left-2.5 top-1/2 -translate-y-1/2">search</span>
+                <input
+                  type="text"
+                  value={docSearch}
+                  onChange={e => setDocSearch(e.target.value)}
+                  placeholder="Filter files..."
+                  className="pl-8 pr-3 py-1 text-xs rounded-xl bg-white/70 border border-outline-variant/30 focus:outline-none focus:border-primary w-48"
+                />
+              </div>
+            </div>
 
             {loading ? (
               <div className="flex justify-center py-16">
                 <div className="w-8 h-8 border-2 border-primary border-t-transparent rounded-full animate-spin" />
               </div>
-            ) : documents.length === 0 ? (
+            ) : documents.filter(d => !docSearch.trim() || d.name.toLowerCase().includes(docSearch.toLowerCase())).length === 0 ? (
               <div className="flex flex-col items-center justify-center py-16 gap-3 text-on-surface-variant">
                 <span className="material-symbols-outlined text-[56px] opacity-30">folder_open</span>
-                <p className="text-sm font-medium">Is folder mein koi file nahi hai</p>
+                <p className="text-sm font-medium">{docSearch ? `No files match "${docSearch}"` : 'Is folder mein koi file nahi hai'}</p>
                 <p className="text-xs opacity-60">Upar se files upload karein</p>
               </div>
             ) : viewMode === 'grid' ? (
               /* Grid View */
               <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-4">
-                {documents.map(doc => {
+                {documents.filter(d => !docSearch.trim() || d.name.toLowerCase().includes(docSearch.toLowerCase())).map(doc => {
                   const fi = fileIcon(doc.type);
                   return (
                     <div key={doc._id} className="group relative bg-white/60 dark:bg-white/5 rounded-2xl border border-white/30 hover:border-primary/40 hover:shadow-lg transition-all duration-200 overflow-hidden">
@@ -769,7 +783,7 @@ export function DocumentManager() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-white/10">
-                    {documents.map(doc => {
+                    {documents.filter(d => !docSearch.trim() || d.name.toLowerCase().includes(docSearch.toLowerCase())).map(doc => {
                       const fi = fileIcon(doc.type);
                       return (
                         <tr key={doc._id} className="hover:bg-white/30 dark:hover:bg-white/5 transition-colors">

@@ -5,12 +5,13 @@ import { ProtectedView } from '../components/ProtectedView';
 import { QRScannerModal } from '../components/QRScannerModal';
 import { useNavigate } from 'react-router-dom';
 import { getMcrLots, useMcrLots } from './McrView';
+import { authFetch } from '../lib/apiClient';
 
 // ── MCR API helper (same proxy as McrView) ────────────────────────────────────
 const MCR_API_BASE = '/api';  // Vite dev proxy + prod both serve /api
 async function mcrEditSave(section: string, rowId: string, data: Record<string, string>) {
   try {
-    await fetch(`${MCR_API_BASE}/mcr/${section}/edits`, {
+    await authFetch(`${MCR_API_BASE}/mcr/${section}/edits`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ rowId, data }),
@@ -58,9 +59,10 @@ export function OutwardEntry() {
   const [rcCount, setRcCount] = useState<string>('');
   const [fcCount, setFcCount] = useState<string>('');
 
-  // Rate + GST calculator
+  // Rate + GST + Scrap TCS (1% u/s 206C) calculator
   const [rate, setRate] = useState<string>('');
   const [gstRate, setGstRate] = useState<number>(0);
+  const [applyTcs, setApplyTcs] = useState<boolean>(false);
 
   const [dateLotApplied, setDateLotApplied] = useState<string>('');
   const [dateSold, setDateSold] = useState<string>(getToday);
@@ -179,15 +181,16 @@ export function OutwardEntry() {
     return deliveries.reduce((sum, d) => sum + (Number(d.quantity) || 0), 0);
   }, [deliveries]);
 
-  // ── Rate × Amount calculation ─────────────────────────────────────────────
+  // ── Rate × Amount + GST + 1% TCS calculation ─────────────────────────────
   const amountCalc = useMemo(() => {
     const qty = totalQtyFromDeliveries;
     const r = Number(rate);
     if (!qty || !r) return null;
     const baseAmount = qty * r;
     const gstAmount = (baseAmount * gstRate) / 100;
-    return { baseAmount, gstAmount, grandTotal: baseAmount + gstAmount };
-  }, [totalQtyFromDeliveries, rate, gstRate]);
+    const tcsAmount = applyTcs ? ((baseAmount + gstAmount) * 1) / 100 : 0;
+    return { baseAmount, gstAmount, tcsAmount, grandTotal: baseAmount + gstAmount + tcsAmount };
+  }, [totalQtyFromDeliveries, rate, gstRate, applyTcs]);
 
   const selectedItem = useMemo(() => {
     if (!selectedItemId || !items) return null;
@@ -342,6 +345,12 @@ export function OutwardEntry() {
         if (rcCount) entryData.rcCount = Number(rcCount);
         if (fcCount) entryData.fcCount = Number(fcCount);
       }
+      if (rate) {
+        entryData.rate = Number(rate);
+        entryData.gstRate = gstRate;
+        entryData.tcsApplied = applyTcs;
+        if (amountCalc) entryData.totalAmount = +amountCalc.grandTotal.toFixed(2);
+      }
 
       await db.outwardEntries.add(entryData);
 
@@ -388,7 +397,7 @@ export function OutwardEntry() {
       setSelectedItemId(''); setLotNumber(''); setHsnCode(''); setHsnAutoFilled(false);
       setUnitId(''); setFirmName(''); setFirmInput('');
       setWeightPerNos(''); setRcCount(''); setFcCount('');
-      setRate(''); setGstRate(0); setDateLotApplied(''); setDateSold(getToday());
+      setRate(''); setGstRate(0); setApplyTcs(false); setDateLotApplied(''); setDateSold(getToday());
       setDeliveries([{ ...emptyDelivery(), isFinal: true }]);
       setSelectedMcrLot(null); setMcrSearchQuery('');
       setTimeout(() => setStatus(null), 4000);
@@ -456,7 +465,7 @@ export function OutwardEntry() {
                     required
                   >
                     <option value="">-- Choose Material --</option>
-                    {items?.sort((a, b) => a.name.localeCompare(b.name)).map(item => (
+                    {[...(items || [])].sort((a, b) => a.name.localeCompare(b.name)).map(item => (
                       <option key={item.id} value={item.id}>{item.name}{item.hsnCode ? ` (HSN: ${item.hsnCode})` : ''}</option>
                     ))}
                   </select>
@@ -866,6 +875,15 @@ export function OutwardEntry() {
                       </div>
                       <label className="absolute left-4 -top-0.5 bg-surface/80 px-1 font-body-sm text-body-sm text-indigo-600 scale-85 pointer-events-none">GST Rate</label>
                     </div>
+                    <label className="mt-2 inline-flex items-center gap-2 text-xs font-medium text-indigo-700 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={applyTcs}
+                        onChange={(e) => setApplyTcs(e.target.checked)}
+                        className="rounded border-indigo-300 text-indigo-600 focus:ring-indigo-400"
+                      />
+                      Apply 1% Scrap TCS (Sec 206C)
+                    </label>
                   </div>
 
                   {amountCalc ? (
@@ -878,6 +896,12 @@ export function OutwardEntry() {
                         <div className="flex justify-between text-xs text-indigo-500">
                           <span>GST ({gstRate}%)</span>
                           <span className="font-semibold">₹{amountCalc.gstAmount.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</span>
+                        </div>
+                      )}
+                      {applyTcs && amountCalc.tcsAmount > 0 && (
+                        <div className="flex justify-between text-xs text-indigo-500">
+                          <span>TCS (1%)</span>
+                          <span className="font-semibold">₹{amountCalc.tcsAmount.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</span>
                         </div>
                       )}
                       <div className="flex justify-between text-sm text-indigo-800 border-t border-indigo-200 pt-1 mt-1">

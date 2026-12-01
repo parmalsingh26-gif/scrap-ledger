@@ -4,7 +4,15 @@ import autoTable from 'jspdf-autotable';
 import ExcelJS from 'exceljs';
 
 import { cn } from '../lib/utils';
+import { authFetch, safeJsonParse } from '../lib/apiClient';
 import allMonthsDataRaw from '../../all_months_attendance.json';
+import {
+  THEME,
+  configureExcelPrint,
+  downloadWorkbook,
+  drawPdfHeader,
+  stampPdfFooters,
+} from '../utils/exportTheme';
 
 const allMonthsData: Record<string, Employee[]> = allMonthsDataRaw as any;
 
@@ -85,8 +93,10 @@ function getTsVals(e: Employee, days: number) {
   const leave = e.tsOverride?.leave ?? t.leaveHrs;
   const nh    = e.tsOverride?.nh    ?? t.nhHrs;
   const duty  = e.tsOverride?.duty  ?? t.dutyHrs;
-  const lncod=cr+leave+nh+duty; const total=t.monthDutyHr;
-  return { cr, leave, nh, duty, lncod, total, hours: total-lncod };
+  const lncod = cr + leave + nh + duty;
+  const total = t.monthDutyHr;
+  const rawHours = total - lncod;
+  return { cr, leave, nh, duty, lncod, total, hours: Math.max(0, rawHours), isNegative: rawHours < 0 };
 }
 
 function sortByCategory(emps: Employee[], cc: Record<string,number>): Employee[] {
@@ -124,11 +134,11 @@ const TD_TS   = "border border-[#D8D3C4] p-0 text-center text-[11.5px]";
 const TD_NE   = "border border-[#D8D3C4] p-1 text-center text-[11.5px]";
 
 /** Editable number cell — shows ⚠ badge when value differs from auto-computed */
-function TsCell({val, computed, onChange, onReset}: {val:number; computed:number; onChange:(v:number)=>void; onReset:()=>void}) {
+function TsCell({val, computed, disabled, onChange, onReset}: {val:number; computed:number; disabled?:boolean; onChange:(v:number)=>void; onReset:()=>void}) {
   const mismatch = val !== computed;
   return (
     <div className="relative flex items-center justify-center">
-      {mismatch && (
+      {mismatch && !disabled && (
         <button
           title={`Auto-computed: ${computed} hrs. Click to reset.`}
           onClick={onReset}
@@ -137,9 +147,10 @@ function TsCell({val, computed, onChange, onReset}: {val:number; computed:number
       )}
       <input
         type="number" min={0} value={val}
-        onChange={e => onChange(Math.max(0, Number(e.target.value)))}
+        disabled={disabled}
+        onChange={e => onChange(Math.max(0, Number(e.target.value) || 0))}
         className={cn(
-          "w-full min-w-[42px] text-center border-none text-[11.5px] focus:bg-yellow-50 focus:outline focus:outline-1 focus:outline-[#E0A526] py-1 px-0.5",
+          "w-full min-w-[42px] text-center border-none text-[11.5px] focus:bg-yellow-50 focus:outline focus:outline-1 focus:outline-[#E0A526] py-1 px-0.5 disabled:opacity-75",
           mismatch ? "bg-yellow-50 font-semibold" : "bg-transparent"
         )}
       />
@@ -148,27 +159,30 @@ function TsCell({val, computed, onChange, onReset}: {val:number; computed:number
 }
 
 /** Double-click to edit any text inline */
-function InlineEdit({value, onChange, className, printClass}: {value:string; onChange:(v:string)=>void; className?:string; printClass?:string}) {
+function InlineEdit({value, disabled, onChange, className, printClass}: {value:string; disabled?:boolean; onChange:(v:string)=>void; className?:string; printClass?:string}) {
   const [editing, setEditing] = React.useState(false);
   const [local, setLocal]     = React.useState(value);
   React.useEffect(()=>setLocal(value),[value]);
-  if (editing) {
+  if (editing && !disabled) {
     return (
       <input
         autoFocus
         value={local}
         onChange={e=>setLocal(e.target.value)}
         onBlur={()=>{ onChange(local); setEditing(false); }}
-        onKeyDown={e=>{ if(e.key==='Enter'||e.key==='Escape'){onChange(local);setEditing(false);} }}
+        onKeyDown={e=>{
+          if(e.key==='Enter'){ onChange(local); setEditing(false); }
+          if(e.key==='Escape'){ setLocal(value); setEditing(false); }
+        }}
         className={cn("border border-[#E0A526] bg-white px-1 py-0.5 rounded text-[11.5px] min-w-[60px]", className)}
       />
     );
   }
   return (
     <span
-      onDoubleClick={()=>{ setLocal(value); setEditing(true); }}
-      title="Double-click to edit"
-      className={cn("cursor-text border-b border-dashed border-transparent hover:border-[#E0A526] no-print-editable", className, printClass)}
+      onDoubleClick={()=>{ if(!disabled){ setLocal(value); setEditing(true); } }}
+      title={disabled ? 'Month is locked' : 'Double-click to edit'}
+      className={cn(disabled ? "cursor-default" : "cursor-text border-b border-dashed border-transparent hover:border-[#E0A526] no-print-editable", className, printClass)}
     >{value}</span>
   );
 }
@@ -179,6 +193,7 @@ const TS_HDR_DEFAULT = { title:'TIME SHEET   PAY GROUP 0827   FOR DIRECT WORKER 
 export function AttendanceTimesheet() {
   const now = new Date();
   const [year,setYear]   = useState(now.getFullYear());
+  const [yearInput, setYearInput] = useState(String(now.getFullYear()));
   const [month,setMonth] = useState(now.getMonth());
   const [days,setDays]   = useState<Day[]>([]);
   const [employees,setEmployees] = useState<Employee[]>([]);
@@ -187,34 +202,105 @@ export function AttendanceTimesheet() {
   const [saving,setSaving]     = useState(false);
   const [saveErr,setSaveErr]   = useState('');
   const [dataLoaded,setDataLoaded] = useState(false);
+  const [monthLocked, setMonthLocked] = useState(false);
   const [showAddEmp,setShowAddEmp] = useState(false);
   const [showImport,setShowImport] = useState(false);
   const [importData,setImportData] = useState<any>(null);
   const [importPreview,setImportPreview] = useState<{key:string, count:number}[]>([]);
   const [selectedImportKey,setSelectedImportKey] = useState<string>('');
   const saveTimer = useRef<ReturnType<typeof setTimeout>|null>(null);
-  const isCarryForward = useRef(false);  // true when employees came from prev month carry-forward
+  const isDirtyRef = useRef(false);       // true ONLY after actual user edit
+  const activeYmRef = useRef({ year: now.getFullYear(), month: now.getMonth() });
+  const latestEmployeesRef = useRef<Employee[]>([]);
+  latestEmployeesRef.current = employees;
+
   const [catCodes,setCatCodes] = useState<Record<string,number>>(()=>{
-    try{const s=localStorage.getItem('catCodes');return s?{...DEFAULT_CAT_CODES,...JSON.parse(s)}:{...DEFAULT_CAT_CODES};}catch{return{...DEFAULT_CAT_CODES};}
+    return {...DEFAULT_CAT_CODES, ...safeJsonParse(localStorage.getItem('catCodes'), {})};
   });
   useEffect(()=>{try{localStorage.setItem('catCodes',JSON.stringify(catCodes));}catch{}},[catCodes]);
   const allCats=useMemo(()=>Object.keys(catCodes).sort((a,b)=>(catCodes[a]??999)-(catCodes[b]??999)),[catCodes]);
 
-  // ── TS Header (persisted per month via localStorage) ────────────────
+  // ── TS Header (synced to MongoDB + localStorage fallback) ────────────
   const tsHdrKey = `tsHeader-${year}-${month}`;
   const [tsHdr, setTsHdr] = useState(TS_HDR_DEFAULT);
-  const updHdr = (k: keyof typeof TS_HDR_DEFAULT, v: string) =>
-    setTsHdr(p => { const n={...p,[k]:v}; localStorage.setItem(tsHdrKey,JSON.stringify(n)); return n; });
+  const updHdr = (k: keyof typeof TS_HDR_DEFAULT, v: string) => {
+    if (monthLocked) return;
+    setTsHdr(p => {
+      const n = { ...p, [k]: v };
+      try { localStorage.setItem(tsHdrKey, JSON.stringify(n)); } catch {}
+      authFetch(`/api/attendance/${year}/${month}/meta`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tsHeader: n }),
+      }).catch(() => {});
+      return n;
+    });
+  };
 
-  // Load tsHeader when month/year changes
-  useEffect(()=>{
-    const raw=localStorage.getItem(`tsHeader-${year}-${month}`);
-    setTsHdr(raw ? {...TS_HDR_DEFAULT,...JSON.parse(raw)} : TS_HDR_DEFAULT);
-  },[year,month]);
+  // Toggle Month Lock / Freeze (persisted in MongoDB)
+  const toggleMonthLock = async () => {
+    const nextLocked = !monthLocked;
+    if (nextLocked && isDirtyRef.current) {
+      await flushPendingSave();
+    }
+    setMonthLocked(nextLocked);
+    try {
+      await authFetch(`/api/attendance/${year}/${month}/meta`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ locked: nextLocked }),
+      });
+    } catch {
+      setSaveErr('Could not sync lock state.');
+    }
+  };
+
+  // Flush any pending unsaved edits immediately (before switching months/years)
+  const flushPendingSave = useCallback(async () => {
+    if (saveTimer.current) {
+      clearTimeout(saveTimer.current);
+      saveTimer.current = null;
+    }
+    if (!isDirtyRef.current || latestEmployeesRef.current.length === 0) return;
+    const { year: sy, month: sm } = activeYmRef.current;
+    const payload = latestEmployeesRef.current;
+    isDirtyRef.current = false;
+    try {
+      await authFetch(`/api/attendance/${sy}/${sm}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ employees: payload }),
+      });
+    } catch {
+      // ignore flush error, offline cache still preserved
+    }
+  }, []);
+
+  // Load tsHeader + lock state from cloud (falling back to localStorage)
+  useEffect(() => {
+    const localHdr = safeJsonParse<Partial<typeof TS_HDR_DEFAULT>>(localStorage.getItem(`tsHeader-${year}-${month}`), {});
+    setTsHdr({ ...TS_HDR_DEFAULT, ...localHdr });
+    setMonthLocked(false);
+    authFetch(`/api/attendance/${year}/${month}/meta`)
+      .then(r => (r.ok ? r.json() : null))
+      .then(meta => {
+        if (!meta) return;
+        if (meta.tsHeader) {
+          const merged = { ...TS_HDR_DEFAULT, ...meta.tsHeader };
+          setTsHdr(merged);
+          try { localStorage.setItem(`tsHeader-${year}-${month}`, JSON.stringify(merged)); } catch {}
+        }
+        setMonthLocked(!!meta.locked);
+      })
+      .catch(() => {});
+  }, [year, month]);
 
   // ── Load from MongoDB ──────────────────────────────────────────────
   const loadMonth = useCallback(async (y:number,m:number,forceSeed=false) => {
-    setLoading(true); setDataLoaded(false);
+    await flushPendingSave();
+    activeYmRef.current = { year: y, month: m };
+    isDirtyRef.current = false;
+    setLoading(true); setDataLoaded(false); setSaveErr('');
     const nd = buildDays(y,m); setDays(nd);
     const fillUpTo = getAutoFillUpTo(y,m,nd.length);
 
@@ -232,15 +318,15 @@ export function AttendanceTimesheet() {
       } else {
         setEmployees(sortByCategory(seedEmployees(nd,fillUpTo),catCodes));
       }
+      if (forceSeed) isDirtyRef.current = true;
     };
 
     // ── Try previous month's saved data for carry-forward ──
-    // Returns the carried-forward employees or null if no prev data
     const loadPrevMonthEmployees = async (): Promise<Employee[] | null> => {
       const prevM = m === 0 ? 11 : m - 1;
       const prevY = m === 0 ? y - 1 : y;
       try {
-        const prevSaved = await fetch(`/api/attendance/${prevY}/${prevM}`).then(r => {
+        const prevSaved = await authFetch(`/api/attendance/${prevY}/${prevM}`).then(r => {
           if (!r.ok) return [];
           return r.json();
         });
@@ -260,7 +346,6 @@ export function AttendanceTimesheet() {
       if (!forceSeed) {
         const prevEmps = await loadPrevMonthEmployees();
         if (prevEmps && prevEmps.length > 0) {
-          isCarryForward.current = true;  // mark: don't auto-save on this load
           setEmployees(sortByCategory(prevEmps, catCodes));
           return;
         }
@@ -268,38 +353,19 @@ export function AttendanceTimesheet() {
       applyJsonOrSeed();
     };
 
-
     // If saved employees exist but NO status is filled, treat as untouched → try carry-forward
     const hasRealStatus = (emps: Employee[]) =>
       emps.some(e => e.status.some(s => s !== '' && s !== 'SUNDAY'));
 
     try {
-      const saved: Employee[] = forceSeed ? [] : await fetch(`/api/attendance/${y}/${m}`).then(r=>r.json());
+      const saved: Employee[] = forceSeed ? [] : await authFetch(`/api/attendance/${y}/${m}`).then(r=> r.ok ? r.json() : []);
       if(Array.isArray(saved) && saved.length>0 && hasRealStatus(saved)) {
-        // Month has actual user-entered data — use it
-        const monthKey = `${MONTHS[m]} ${y}`;
-        const hasJson = allMonthsData[monthKey] && allMonthsData[monthKey].length > 0;
-        
+        // Month has actual user-entered data — preserve ALL user edits (never overwrite from static JSON!)
         const aligned = saved.map(e => {
-          const s=[...e.status];
+          const s=[...(e.status || [])];
           while(s.length<nd.length) s.push('');
           nd.forEach((d,i)=>{ if(d.isSunday&&!s[i]) s[i]='SUNDAY'; });
-          
-          let overrides = {};
-          if (hasJson) {
-            const jsonEmp = allMonthsData[monthKey].find(je => je.id === e.id);
-            if (jsonEmp) {
-              overrides = {
-                name: jsonEmp.name,
-                pf: jsonEmp.pf,
-                tno: jsonEmp.tno,
-                category: jsonEmp.category,
-                workOrder: jsonEmp.workOrder
-              };
-            }
-          }
-          
-          return {...e, ...overrides, status:s.slice(0,nd.length)};
+          return {...e, status:s.slice(0,nd.length)};
         });
         setEmployees(sortByCategory(aligned,catCodes));
       } else {
@@ -310,68 +376,91 @@ export function AttendanceTimesheet() {
       await applySeedFallback();
     } finally { setLoading(false); setDataLoaded(true); }
 
-  }, [catCodes]);
+  }, [catCodes, flushPendingSave]);
 
   // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(()=>{ loadMonth(year,month); },[loadMonth]);
 
-  // ── Debounced auto-save ────────────────────────────────────────────
+  // ── Debounced auto-save (ONLY when user actually made edits!) ──────
   useEffect(()=>{
-    if(!dataLoaded||employees.length===0) return;
-    // Skip auto-save on initial carry-forward load — user hasn't made changes yet
-    if (isCarryForward.current) { isCarryForward.current = false; return; }
+    if(!dataLoaded||employees.length===0||!isDirtyRef.current||monthLocked) return;
     if(saveTimer.current) clearTimeout(saveTimer.current);
     setSaveErr('');
+    const targetY = activeYmRef.current.year;
+    const targetM = activeYmRef.current.month;
     saveTimer.current = setTimeout(async()=>{
       setSaving(true);
       try {
-        const r = await fetch(`/api/attendance/${year}/${month}`,{
+        const r = await authFetch(`/api/attendance/${targetY}/${targetM}`,{
           method:'PUT', headers:{'Content-Type':'application/json'},
           body:JSON.stringify({employees}),
         });
-        if(!r.ok) throw new Error();
-      } catch { setSaveErr('Auto-save failed.'); }
+        if(!r.ok) {
+          const errBody = await r.json().catch(() => ({}));
+          throw new Error(errBody.error || 'Auto-save failed.');
+        }
+        isDirtyRef.current = false;
+      } catch (err: any) { setSaveErr(err?.message || 'Auto-save failed.'); }
       finally { setSaving(false); }
     },1200);
     return ()=>{ if(saveTimer.current) clearTimeout(saveTimer.current); };
-  },[employees,dataLoaded]);
+  },[employees,dataLoaded,monthLocked]);
+
+  // Helper to mark state dirty on any user mutation
+  const mutateEmployees = (updater: (prev: Employee[]) => Employee[]) => {
+    if (monthLocked) return;
+    isDirtyRef.current = true;
+    setEmployees(updater);
+  };
 
   // ── Controls ──────────────────────────────────────────────────────
   const handleAdd = () => {
+    if (monthLocked) return;
     setShowAddEmp(true);
   };
   const doAddEmp = (name:string, pf:string, tno:string, cat:string, wo:string) => {
     const nd=buildDays(year,month); const fu=getAutoFillUpTo(year,month,nd.length);
     const newSr=Math.max(0,...employees.map(e=>e.sr))+1;
-    setEmployees(p=>sortByCategory([...p,mkEmp(newSr,name,pf,tno,cat,wo,nd,fu)],catCodes));
+    mutateEmployees(p=>sortByCategory([...p,mkEmp(newSr,name,pf,tno,cat,wo,nd,fu)],catCodes));
     setShowAddEmp(false);
   };
   const updField = (id:string,f:keyof Employee,v:string) =>
-    setEmployees(p=>{const u=p.map(e=>e.id===id?{...e,[f]:v}:e);return f==='category'?sortByCategory(u,catCodes):u;});
+    mutateEmployees(p=>{const u=p.map(e=>e.id===id?{...e,[f]:v}:e);return f==='category'?sortByCategory(u,catCodes):u;});
   const updStatus = (id:string,di:number,v:string) =>
-    setEmployees(p=>p.map(e=>{if(e.id!==id)return e;const s=[...e.status];s[di]=v;return{...e,status:s};}));
-  const removeEmp = (id:string) =>
-    setEmployees(p=>p.filter(e=>e.id!==id).map((e,i)=>({...e,sr:i+1})));
+    mutateEmployees(p=>p.map(e=>{if(e.id!==id)return e;const s=[...e.status];s[di]=v;return{...e,status:s};}));
+  const removeEmp = (id:string) => {
+    if (monthLocked) return;
+    const emp = employees.find(e => e.id === id);
+    if (!window.confirm(`Remove employee "${emp?.name || 'this employee'}" from ${MONTHS[month]} ${year}?`)) return;
+    mutateEmployees(p=>p.filter(e=>e.id!==id).map((e,i)=>({...e,sr:i+1})));
+  };
 
   // ── Bulk Mark: mark all employees on a given day with a status ────────────────
   const [quickFillStatus, setQuickFillStatus] = useState<string>('P');
   const markDayStatus = (di: number, status: string) => {
-    setEmployees(p => p.map(e => {
+    mutateEmployees(p => p.map(e => {
       const s = [...e.status];
       if (s[di] !== 'SUNDAY') s[di] = status;
       return { ...e, status: s };
     }));
   };
   const markAllDaysStatus = (status: string) => {
-    setEmployees(p => p.map(e => ({
+    mutateEmployees(p => p.map(e => ({
       ...e,
       status: e.status.map(s => s === 'SUNDAY' ? 'SUNDAY' : status),
     })));
   };
 
-  // TS override setter — stored on employee, auto-saves to DB
+  // TS override setter & clean reset (deletes key instead of pinning old computed value)
   const setTsOv = (id:string, field:keyof TsOverride, v:number) =>
-    setEmployees(p=>p.map(e=>e.id!==id?e:{...e, tsOverride:{...e.tsOverride,[field]:v}}));
+    mutateEmployees(p=>p.map(e=>e.id!==id?e:{...e, tsOverride:{...e.tsOverride,[field]:v}}));
+  const clearTsOv = (id:string, field:keyof TsOverride) =>
+    mutateEmployees(p=>p.map(e=>{
+      if(e.id!==id) return e;
+      const next: TsOverride = {...(e.tsOverride || {})};
+      delete next[field];
+      return {...e, tsOverride: Object.keys(next).length ? next : undefined};
+    }));
 
   const exportMonthJSON = () => {
     const dataStr = JSON.stringify(employees, null, 2);
@@ -390,114 +479,195 @@ export function AttendanceTimesheet() {
   const workOrders  = useMemo(()=>Array.from(new Set(tsEmployees.map(e=>e.workOrder).filter(Boolean))),[tsEmployees]);
   const tsCatOrder  = useMemo(()=>{const cats=Array.from(new Set(tsEmployees.map(e=>e.category)));return cats.sort((a,b)=>(catCodes[a]??999)-(catCodes[b]??999));},[tsEmployees,catCodes]);
 
-  // ── PDF Export — Portrait A4, exact TS format ─────────────────────
+  // ── PDF Export — Executive Portrait A4, official Railways TS format ────────
   const downloadPDF = () => {
-    const doc = new jsPDF({orientation:'portrait',format:'a4',unit:'mm'});
-    const PW=210, ML=12, MW=PW-ML*2;
-    let y = ML;
+    const doc = new jsPDF({ orientation: 'portrait', format: 'a4', unit: 'mm' });
+    const PW = 210, ML = 12;
 
-    // Header
-    doc.setFontSize(11);doc.setFont('helvetica','bold');
-    doc.text('TIME SHEET   PAY GROUP 0827   FOR DIRECT WORKER   BVP WORKSHOP',PW/2,y,{align:'center'});
-    y+=5;
-    doc.setFontSize(7.5);doc.setFont('helvetica','normal');
-    doc.text(`Date From: 01/${String(month+1).padStart(2,'0')}/${year}     To: ${days.length}/${String(month+1).padStart(2,'0')}/${year}`,ML,y);
-    doc.text('Section: Scrap  |  Sec. Code: 632  |  Consignee: 93798',PW-ML,y,{align:'right'});
-    y+=5;
+    let y = drawPdfHeader(
+      doc,
+      tsHdr.title.toUpperCase(),
+      `Pay Group: 0827  •  Period: ${MONTHS[month]} ${year}  •  Section: ${tsHdr.section}`,
+      'TIME SHEET'
+    );
 
-    // Per-category tables
-    tsCatOrder.forEach(cat=>{
-      const rows=tsEmployees.filter(e=>e.category===cat);
-      if(!rows.length) return;
-      type WoSums={cr:number;leave:number;nh:number;duty:number;lncod:number;hours:number;total:number};
-      const wos:Record<string,WoSums>={};
-      workOrders.forEach(wo=>{wos[wo]={cr:0,leave:0,nh:0,duty:0,lncod:0,hours:0,total:0};});
-      let catTot=0;
+    // Bordered Official Metadata Strip
+    doc.setFillColor(...THEME.pdf.zebra);
+    doc.setDrawColor(...THEME.pdf.slate200);
+    doc.setLineWidth(0.3);
+    doc.roundedRect(ML, y, PW - ML * 2, 10, 1.5, 1.5, 'FD');
 
-      // Two-level header
-      const wo0=workOrders[0]||'';
-      const head=[
-        ['Category','Code','T.No',...workOrders.flatMap(wo=>[wo,'','','','','']),'Total'],
-        ['','','',...workOrders.flatMap(()=>['CR','LEAVE','NH','ON DUTY','L+NH+CR+ON DUTY','Hours']),''],
+    doc.setFontSize(7.5);
+    doc.setFont('helvetica', 'bold');
+    doc.setTextColor(...THEME.pdf.navy);
+    const fromStr = `01/${String(month + 1).padStart(2, '0')}/${year}`;
+    const toStr = `${String(days.length).padStart(2, '0')}/${String(month + 1).padStart(2, '0')}/${year}`;
+    doc.text(`Date From: ${fromStr}   To: ${toStr}`, ML + 4, y + 6.3);
+    doc.text(`Section: ${tsHdr.section}  |  Sec. Code: ${tsHdr.secCode}  |  Consignee: ${tsHdr.consignee}`, PW - ML - 4, y + 6.3, { align: 'right' });
+    y += 13.5;
+
+    // Per-category tables with properly merged Work Order colSpan headers
+    tsCatOrder.forEach(cat => {
+      const rows = tsEmployees.filter(e => e.category === cat);
+      if (!rows.length) return;
+      type WoSums = { cr: number; leave: number; nh: number; duty: number; lncod: number; hours: number; total: number };
+      const wos: Record<string, WoSums> = {};
+      workOrders.forEach(wo => { wos[wo] = { cr: 0, leave: 0, nh: 0, duty: 0, lncod: 0, hours: 0, total: 0 }; });
+      let catTot = 0;
+
+      const head: any[][] = [
+        [
+          { content: 'Category', rowSpan: 2, styles: { valign: 'middle' } },
+          { content: 'Code', rowSpan: 2, styles: { valign: 'middle' } },
+          { content: 'T.No', rowSpan: 2, styles: { valign: 'middle' } },
+          ...workOrders.map(wo => ({ content: `WORK ORDER: ${wo}`, colSpan: 6, styles: { halign: 'center' } })),
+          { content: 'Total', rowSpan: 2, styles: { valign: 'middle' } },
+        ],
+        [
+          ...workOrders.flatMap(() => ['CR', 'LEAVE', 'NH', 'ON DUTY', 'L+NH+CR+OD', 'Hours']),
+        ],
       ];
 
-      const body:(string|number)[][]=[];
-      rows.forEach((e,ri)=>{
-        const tv=getTsVals(e,days.length);
-        catTot+=tv.total;
-        const wo=e.workOrder;
-        if(wos[wo]){wos[wo].cr+=tv.cr;wos[wo].leave+=tv.leave;wos[wo].nh+=tv.nh;wos[wo].duty+=tv.duty;wos[wo].lncod+=tv.lncod;wos[wo].hours+=tv.hours;wos[wo].total+=tv.total;}
+      const body: (string | number)[][] = [];
+      rows.forEach((e, ri) => {
+        const tv = getTsVals(e, days.length);
+        catTot += tv.total;
+        const wo = e.workOrder;
+        if (wos[wo]) {
+          wos[wo].cr += tv.cr; wos[wo].leave += tv.leave; wos[wo].nh += tv.nh;
+          wos[wo].duty += tv.duty; wos[wo].lncod += tv.lncod; wos[wo].hours += tv.hours; wos[wo].total += tv.total;
+        }
         body.push([
-          ri===0?cat:'', ri===0?(catCodes[cat]??''):'',
+          ri === 0 ? cat : '',
+          ri === 0 ? (catCodes[cat] ?? '') : '',
           e.tno.split('/')[0],
-          ...workOrders.flatMap(wo2=>{
-            const is=wo===wo2;
-            return [is?tv.cr:'',is?tv.leave:'',is?tv.nh:'',is?tv.duty:'',is?tv.lncod:'',is?tv.hours:''];
+          ...workOrders.flatMap(wo2 => {
+            const is = wo === wo2;
+            return [is ? tv.cr : '', is ? tv.leave : '', is ? tv.nh : '', is ? tv.duty : '', is ? tv.lncod : '', is ? tv.hours : ''];
           }),
           tv.total,
         ]);
       });
-      body.push(['Total Hours','',...Array(workOrders.length===0?1:1).fill(''),
-        ...workOrders.flatMap(wo2=>[wos[wo2].cr,wos[wo2].leave,wos[wo2].nh,wos[wo2].duty,wos[wo2].lncod,wos[wo2].hours]),
-        catTot]);
 
-      autoTable(doc,{
-        head,body,startY:y,
-        styles:{fontSize:6.5,cellPadding:1.1,font:'helvetica'},
-        headStyles:{fillColor:[18,33,61],textColor:255,fontStyle:'bold',halign:'center'},
-        alternateRowStyles:{fillColor:[245,243,236]},
-        bodyStyles:{halign:'center'},
-        columnStyles:{0:{halign:'center'},1:{halign:'center'},2:{halign:'center'}},
-        margin:{left:ML,right:ML},
+      const foot: any[][] = [[
+        { content: 'Total Hours', colSpan: 3, styles: { halign: 'right', fontStyle: 'bold' } },
+        ...workOrders.flatMap(wo2 => [wos[wo2].cr, wos[wo2].leave, wos[wo2].nh, wos[wo2].duty, wos[wo2].lncod, wos[wo2].hours]),
+        catTot,
+      ]];
+
+      autoTable(doc, {
+        head,
+        body,
+        foot,
+        startY: y,
+        styles: { fontSize: 6.5, cellPadding: 1.2, font: 'helvetica', lineColor: THEME.pdf.slate200, lineWidth: 0.18 },
+        headStyles: { fillColor: THEME.pdf.navy, textColor: THEME.pdf.white, fontStyle: 'bold', halign: 'center' },
+        footStyles: { fillColor: THEME.pdf.totalBg, textColor: THEME.pdf.navy, fontStyle: 'bold', halign: 'center' },
+        alternateRowStyles: { fillColor: THEME.pdf.zebra },
+        bodyStyles: { halign: 'center' },
+        columnStyles: { 0: { fontStyle: 'bold' }, 2: { fontStyle: 'bold' } },
+        margin: { left: ML, right: ML, bottom: 16 },
       });
-      y=(doc as any).lastAutoTable.finalY+3;
+      y = ((doc as any).lastAutoTable?.finalY || y) + 3.5;
     });
 
-    // Grand summary
-    y+=2;
-    type GS={cr:number;leave:number;nh:number;duty:number;lncod:number;hours:number};
-    const gs:Record<string,GS>={};
-    workOrders.forEach(wo=>{gs[wo]={cr:0,leave:0,nh:0,duty:0,lncod:0,hours:0};});
-    const catSummaryRows:(string|number)[][]=[];
-    let grandTot=0;
-    tsCatOrder.forEach(cat=>{
-      const cr2=tsEmployees.filter(e=>e.category===cat);
-      const cs2:GS={cr:0,leave:0,nh:0,duty:0,lncod:0,hours:0};
-      let ct2=0;
-      cr2.forEach(e=>{
-        const tv=getTsVals(e,days.length);
-        ct2+=tv.total; grandTot+=tv.total;
-        const wo=e.workOrder;
-        if(gs[wo]){gs[wo].cr+=tv.cr;gs[wo].leave+=tv.leave;gs[wo].nh+=tv.nh;gs[wo].duty+=tv.duty;gs[wo].lncod+=tv.lncod;gs[wo].hours+=tv.hours;}
-        if(cs2){cs2.cr+=tv.cr;cs2.leave+=tv.leave;cs2.nh+=tv.nh;cs2.duty+=tv.duty;cs2.lncod+=tv.lncod;cs2.hours+=tv.hours;}
-      });
-      catSummaryRows.push([cat,catCodes[cat]??'',
-        ...workOrders.flatMap(wo2=>[cs2.cr,cs2.leave,cs2.nh,cs2.duty,cs2.lncod,cs2.hours]),ct2]);
-    });
-    catSummaryRows.push(['Total Hours','',
-      ...workOrders.flatMap(wo2=>[gs[wo2].cr,gs[wo2].leave,gs[wo2].nh,gs[wo2].duty,gs[wo2].lncod,gs[wo2].hours]),grandTot]);
+    // Grand summary — per-category, per-work-order
+    if (y > doc.internal.pageSize.getHeight() - 62) {
+      doc.addPage();
+      y = 14;
+    } else {
+      y += 2;
+    }
 
-    const sumHead=[
-      ['Category','Code',...workOrders.flatMap(wo=>[wo,'','','','','']),'Total'],
-      ['','',...workOrders.flatMap(()=>['CR','LEAVE','NH','ON DUTY','L+NH+CR+ON DUTY','Hours']),''],
+    doc.setFillColor(...THEME.pdf.indigo);
+    doc.roundedRect(ML, y, PW - ML * 2, 6.5, 1.2, 1.2, 'F');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(8);
+    doc.setTextColor(...THEME.pdf.white);
+    doc.text('GRAND SUMMARY — CATEGORY & WORK ORDER WISE HOURS', ML + 4, y + 4.4);
+    y += 8.5;
+
+    type GS = { cr: number; leave: number; nh: number; duty: number; lncod: number; hours: number };
+    const gs: Record<string, GS> = {};
+    workOrders.forEach(wo => { gs[wo] = { cr: 0, leave: 0, nh: 0, duty: 0, lncod: 0, hours: 0 }; });
+    const catSummaryRows: (string | number)[][] = [];
+    let grandTot = 0;
+
+    tsCatOrder.forEach(cat => {
+      const cr2 = tsEmployees.filter(e => e.category === cat);
+      const csByWo: Record<string, GS> = {};
+      workOrders.forEach(wo => { csByWo[wo] = { cr: 0, leave: 0, nh: 0, duty: 0, lncod: 0, hours: 0 }; });
+      let ct2 = 0;
+      cr2.forEach(e => {
+        const tv = getTsVals(e, days.length);
+        ct2 += tv.total; grandTot += tv.total;
+        const wo = e.workOrder;
+        if (gs[wo]) { gs[wo].cr += tv.cr; gs[wo].leave += tv.leave; gs[wo].nh += tv.nh; gs[wo].duty += tv.duty; gs[wo].lncod += tv.lncod; gs[wo].hours += tv.hours; }
+        if (csByWo[wo]) { csByWo[wo].cr += tv.cr; csByWo[wo].leave += tv.leave; csByWo[wo].nh += tv.nh; csByWo[wo].duty += tv.duty; csByWo[wo].lncod += tv.lncod; csByWo[wo].hours += tv.hours; }
+      });
+      catSummaryRows.push([
+        cat,
+        catCodes[cat] ?? '',
+        ...workOrders.flatMap(wo2 => {
+          const c = csByWo[wo2] || { cr: 0, leave: 0, nh: 0, duty: 0, lncod: 0, hours: 0 };
+          return [c.cr, c.leave, c.nh, c.duty, c.lncod, c.hours];
+        }),
+        ct2,
+      ]);
+    });
+
+    const sumHead: any[][] = [
+      [
+        { content: 'Category', rowSpan: 2, styles: { valign: 'middle' } },
+        { content: 'Code', rowSpan: 2, styles: { valign: 'middle' } },
+        ...workOrders.map(wo => ({ content: `WORK ORDER: ${wo}`, colSpan: 6, styles: { halign: 'center' } })),
+        { content: 'Total', rowSpan: 2, styles: { valign: 'middle' } },
+      ],
+      [
+        ...workOrders.flatMap(() => ['CR', 'LEAVE', 'NH', 'ON DUTY', 'L+NH+CR+OD', 'Hours']),
+      ],
     ];
-    autoTable(doc,{
-      head:sumHead,body:catSummaryRows,startY:y,
-      styles:{fontSize:6.5,cellPadding:1.1,font:'helvetica',fontStyle:'italic'},
-      headStyles:{fillColor:[18,33,61],textColor:255,fontStyle:'bold',halign:'center'},
-      alternateRowStyles:{fillColor:[245,243,236]},
-      bodyStyles:{halign:'center'},
-      margin:{left:ML,right:ML},
+    const sumFoot: any[][] = [[
+      { content: 'GRAND TOTAL HOURS', colSpan: 2, styles: { halign: 'right', fontStyle: 'bold' } },
+      ...workOrders.flatMap(wo2 => [gs[wo2].cr, gs[wo2].leave, gs[wo2].nh, gs[wo2].duty, gs[wo2].lncod, gs[wo2].hours]),
+      grandTot,
+    ]];
+
+    autoTable(doc, {
+      head: sumHead,
+      body: catSummaryRows,
+      foot: sumFoot,
+      startY: y,
+      styles: { fontSize: 6.6, cellPadding: 1.3, font: 'helvetica', lineColor: THEME.pdf.slate200, lineWidth: 0.18 },
+      headStyles: { fillColor: THEME.pdf.navy, textColor: THEME.pdf.white, fontStyle: 'bold', halign: 'center' },
+      footStyles: { fillColor: THEME.pdf.navy, textColor: THEME.pdf.white, fontStyle: 'bold', halign: 'center' },
+      alternateRowStyles: { fillColor: THEME.pdf.zebra },
+      bodyStyles: { halign: 'center' },
+      columnStyles: { 0: { fontStyle: 'bold' } },
+      margin: { left: ML, right: ML, bottom: 18 },
     });
-    y=(doc as any).lastAutoTable.finalY+8;
+    y = ((doc as any).lastAutoTable?.finalY || y) + 12;
 
-    // Signature — uses editable tsHdr.signatory (same as preview)
-    doc.setFontSize(8);doc.setFont('helvetica','normal');
-    doc.text(tsHdr.signatory,PW-ML,y,{align:'right'});
-    doc.line(PW-ML-38,y+5,PW-ML,y+5);
+    if (y > doc.internal.pageSize.getHeight() - 24) {
+      doc.addPage();
+      y = 22;
+    }
+
+    // Place (left) & Signatory (right)
+    doc.setFontSize(8);
+    doc.setFont('helvetica', 'bold');
+    doc.setTextColor(...THEME.pdf.slate900);
+    doc.text(`Place: ${tsHdr.place}`, ML, y + 4);
+    doc.text(tsHdr.signatory, PW - ML, y, { align: 'right' });
+    doc.setDrawColor(...THEME.pdf.navy);
+    doc.setLineWidth(0.35);
+    doc.line(PW - ML - 44, y + 5, PW - ML, y + 5);
     doc.setFontSize(7);
-    doc.text('Signature & Stamp',PW-ML-19,y+9,{align:'center'});
+    doc.setFont('helvetica', 'normal');
+    doc.setTextColor(...THEME.pdf.slate600);
+    doc.text('Signature & Official Stamp', PW - ML - 22, y + 9, { align: 'center' });
 
+    stampPdfFooters(doc, `Time Sheet (${MONTHS[month]} ${year}) • ${tsHdr.section} • Bhavnagar Workshop`);
     doc.save(`TimeSheet-${MONTHS[month]}-${year}.pdf`);
   };
 
@@ -527,7 +697,9 @@ export function AttendanceTimesheet() {
       if(s==='P')       return solidFill('FFE4F3E9');
       if(s==='A')       return solidFill('FFFBE7E4');
       if(['LAP','LHAP','CL','LEAVE','1/2 LEAVE'].includes(s)) return solidFill('FFF1E9F4');
-      if(['CR','DUTY'].includes(s)) return solidFill('FFE3F0EE');
+      if(s==='NH')      return solidFill('FFFFF3E0');
+      if(s==='CR')      return solidFill('FFDBEAFE');
+      if(s==='DUTY')    return solidFill('FFE3F0EE');
       if(s==='SUNDAY')  return solidFill('FFECEAE4');
       return solidFill(WHITE);
     };
@@ -535,7 +707,9 @@ export function AttendanceTimesheet() {
       if(s==='P')       return {color:{argb:'FF2E7D4F'},bold:true,size:8,name:'Calibri'};
       if(s==='A')       return {color:{argb:'FFB23A2E'},bold:true,size:8,name:'Calibri'};
       if(['LAP','LHAP','CL','LEAVE','1/2 LEAVE'].includes(s)) return {color:{argb:'FF6E4A7E'},bold:true,size:7,name:'Calibri'};
-      if(['CR','DUTY'].includes(s)) return {color:{argb:'FF1F7A6C'},bold:true,size:8,name:'Calibri'};
+      if(s==='NH')      return {color:{argb:'FFB45309'},bold:true,size:8,name:'Calibri'};
+      if(s==='CR')      return {color:{argb:'FF1D4ED8'},bold:true,size:8,name:'Calibri'};
+      if(s==='DUTY')    return {color:{argb:'FF0F766E'},bold:true,size:8,name:'Calibri'};
       if(s==='SUNDAY')  return {color:{argb:'FF8A8377'},size:7,name:'Calibri'};
       return {color:{argb:'FF12213D'},size:8,name:'Calibri'};
     };
@@ -694,8 +868,8 @@ export function AttendanceTimesheet() {
         });
       });
       ws2.getCell(tsRow,3+tsWOs.length*perWOCols+1).value='';
-      const r3=ws2.getRow(tsRow); r3.height=14;
-      r3.eachCell((c,col)=>{if(col<=tsTotalC)c.style={font:{...hdrFont(8),bold:true},fill:solidFill(CREAM2),alignment:ctrAlign,border:thinBorder()};});
+      const r3=ws2.getRow(tsRow); r3.height=15;
+      r3.eachCell((c,col)=>{if(col<=tsTotalC)c.style={font:bodyFont(8,true,NAVY),fill:solidFill(CREAM2),alignment:ctrAlign,border:thinBorder()};});
       tsRow++;
     };
 
@@ -791,12 +965,11 @@ export function AttendanceTimesheet() {
     ws2.getCell(tsRow,tsTotalC-1).value=tsHdr.signatory;
     ws2.getCell(tsRow,tsTotalC-1).style={font:bodyFont(9,true),alignment:{horizontal:'center',vertical:'middle'},border:{bottom:{style:'medium',color:{argb:NAVY}}}};
 
+    configureExcelPrint(ws1, 'landscape', 3);
+    configureExcelPrint(ws2, 'portrait');
+
     // ── Save ──
-    const buf = await wb.xlsx.writeBuffer();
-    const blob = new Blob([buf],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'});
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a'); a.href=url; a.download=`Attendance-${MONTHS[month]}-${year}.xlsx`;
-    a.click(); URL.revokeObjectURL(url);
+    await downloadWorkbook(wb, `Attendance-${MONTHS[month]}-${year}.xlsx`);
   };
 
 
@@ -845,10 +1018,39 @@ export function AttendanceTimesheet() {
             {MONTHS.map((m,i)=><option key={m} value={i}>{m}</option>)}
           </select>
           <label className="text-[12px] text-[#3C4A66] font-semibold ml-2">Year</label>
-          <input type="number" className="w-20 border border-[#D8D3C4] bg-white px-2 py-1.5 text-[13px] rounded-sm" value={year} onChange={e=>{const y=Number(e.target.value); setYear(y); loadMonth(y,month);}} />
-          <button onClick={()=>{ if(window.confirm('Are you sure you want to clear saved data and reset to default? This cannot be undone.')) loadMonth(year,month,true); }} title="Clear saved data and reload default seed" className="border border-[#B23A2E] text-[#B23A2E] px-2.5 py-1 text-[12px] font-semibold rounded-sm hover:opacity-80">Reset Seed</button>
+          <input
+            type="number"
+            min={2000}
+            max={2100}
+            className="w-20 border border-[#D8D3C4] bg-white px-2 py-1.5 text-[13px] rounded-sm"
+            value={yearInput}
+            onChange={e => {
+              const val = e.target.value;
+              setYearInput(val);
+              const parsed = Number(val);
+              if (/^\d{4}$/.test(val) && parsed >= 2000 && parsed <= 2100) {
+                setYear(parsed);
+                loadMonth(parsed, month);
+              }
+            }}
+            onBlur={() => {
+              const parsed = Number(yearInput);
+              if (!/^\d{4}$/.test(yearInput) || parsed < 2000 || parsed > 2100) {
+                setYearInput(String(year));
+              }
+            }}
+          />
+          <button
+            onClick={toggleMonthLock}
+            title={monthLocked ? 'Month locked hai — unlock karke edit karein' : 'Finalized month ko lock karein taaki accidental edits na hon'}
+            className={cn(
+              "px-2.5 py-1 text-[12px] font-semibold rounded-sm border hover:opacity-80",
+              monthLocked ? "bg-[#B23A2E] text-white border-[#B23A2E]" : "border-[#3C4A66] text-[#3C4A66] bg-white"
+            )}
+          >{monthLocked ? '🔒 Locked' : '🔓 Lock Month'}</button>
+          <button disabled={monthLocked} onClick={()=>{ if(window.confirm('Are you sure you want to clear saved data and reset to default? This cannot be undone.')) loadMonth(year,month,true); }} title="Clear saved data and reload default seed" className="border border-[#B23A2E] text-[#B23A2E] px-2.5 py-1 text-[12px] font-semibold rounded-sm hover:opacity-80 disabled:opacity-40">Reset Seed</button>
           <span className={`no-print text-[11px] ml-1 ${saving?'text-[#E0A526]':saveErr?'text-[#B23A2E]':'text-[#2E7D4F]'}`}>
-            {saving?'⏳ Saving…':saveErr?'⚠ '+saveErr:dataLoaded?'✓ Saved':''}
+            {saving?'⏳ Saving…':saveErr?'⚠ '+saveErr:monthLocked?'🔒 Frozen':dataLoaded?'✓ Saved':''}
           </span>
 
           {/* ── Quick Fill: Bulk status setter ── */}
@@ -856,21 +1058,23 @@ export function AttendanceTimesheet() {
           <label className="text-[11px] text-[#3C4A66] font-semibold">Quick Fill:</label>
           <select
             value={quickFillStatus}
+            disabled={monthLocked}
             onChange={e => setQuickFillStatus(e.target.value)}
-            className="border border-[#D8D3C4] bg-white px-2 py-1.5 text-[12px] text-[#12213D] rounded-sm"
+            className="border border-[#D8D3C4] bg-white px-2 py-1.5 text-[12px] text-[#12213D] rounded-sm disabled:opacity-50"
             title="Yeh status select karo phir niche buttons se apply karo"
           >
             {STATUS.filter(s=>s!=='').map(s => <option key={s} value={s}>{s}</option>)}
           </select>
           <button
+            disabled={monthLocked}
             title={`Sab employees ke sab din ${quickFillStatus} karo (SUNDAY chhodke)`}
             onClick={() => { if(window.confirm(`Sab employees ke SAARE din '${quickFillStatus}' mark karo? (SUNDAY skip hogi)`)) markAllDaysStatus(quickFillStatus); }}
-            className="border border-[#12213D] bg-[#12213D] text-white px-3 py-1 text-[11px] font-semibold rounded-sm hover:opacity-80"
+            className="border border-[#12213D] bg-[#12213D] text-white px-3 py-1 text-[11px] font-semibold rounded-sm hover:opacity-80 disabled:opacity-40"
           >All Days ✓</button>
 
           <span className="flex-1" />
-          <button onClick={handleAdd} className="border border-[#12213D] px-4 py-2 text-[13px] font-semibold rounded-sm hover:opacity-80">+ Add Employee</button>
-          <button onClick={()=>setShowImport(true)} className="border border-[#12213D] px-4 py-2 text-[13px] font-semibold rounded-sm hover:opacity-80">↓ Import</button>
+          <button disabled={monthLocked} onClick={handleAdd} className="border border-[#12213D] px-4 py-2 text-[13px] font-semibold rounded-sm hover:opacity-80 disabled:opacity-40">+ Add Employee</button>
+          <button disabled={monthLocked} onClick={()=>setShowImport(true)} className="border border-[#12213D] px-4 py-2 text-[13px] font-semibold rounded-sm hover:opacity-80 disabled:opacity-40">↓ Import</button>
           <button onClick={exportMonthJSON} className="border border-[#12213D] px-4 py-2 text-[13px] font-semibold rounded-sm hover:opacity-80">↑ Export</button>
           <button onClick={()=>setActiveTab('preview')} className="bg-[#E0A526] text-[#12213D] border border-[#E0A526] px-4 py-2 text-[13px] font-semibold rounded-sm hover:opacity-80">Generate Time Sheet</button>
           <button onClick={()=>window.print()} className="border border-[#12213D] px-4 py-2 text-[13px] font-semibold rounded-sm hover:opacity-80">🖨 Print</button>
@@ -1004,9 +1208,9 @@ export function AttendanceTimesheet() {
           </div>
         )}
 
-        {/* TIME SHEET PREVIEW — also shows for print */}
-        {!loading && (activeTab==='preview') && (
-          <div className="bg-white border border-[#D8D3C4] border-t-0 p-4 overflow-x-auto" style={{fontFamily:'IBM Plex Mono,monospace'}}>
+        {/* TIME SHEET PREVIEW — mounted hidden in Entry tab so Print works from BOTH tabs! */}
+        {!loading && (
+          <div className={cn("bg-white border border-[#D8D3C4] border-t-0 p-4 overflow-x-auto", activeTab !== 'preview' && "only-print-ts")} style={{fontFamily:'IBM Plex Mono,monospace'}}>
 
             {/* Mismatch warning bar */}
             {(()=>{
@@ -1018,7 +1222,7 @@ export function AttendanceTimesheet() {
               return cnt>0?(
                 <div className="no-print mb-2 px-3 py-2 bg-yellow-50 border border-[#E0A526] rounded-sm text-[11.5px] text-[#7A5500] flex items-center gap-3">
                   <span>⚠ <b>{cnt} employee(s)</b> have manual overrides that differ from Attendance Entry data.</span>
-                  <button onClick={()=>setEmployees(p=>p.map(e=>({...e,tsOverride:undefined})))} className="ml-auto border border-[#E0A526] px-2 py-0.5 rounded text-[11px] hover:bg-yellow-100">
+                  <button disabled={monthLocked} onClick={()=>mutateEmployees(p=>p.map(e=>({...e,tsOverride:undefined})))} className="ml-auto border border-[#E0A526] px-2 py-0.5 rounded text-[11px] hover:bg-yellow-100 disabled:opacity-40">
                     Reset All to Computed
                   </button>
                 </div>
@@ -1026,22 +1230,22 @@ export function AttendanceTimesheet() {
             })()}
 
             {/* Header — double-click any field to edit */}
-            <p className="no-print text-[10px] text-[#3C4A66] mb-1">💡 Double-click any heading, section, or signature text to edit it. CR / LEAVE / NH / ON DUTY cells are directly editable.</p>
+            <p className="no-print text-[10px] text-[#3C4A66] mb-1">💡 Double-click any heading, section, work order, or signature text to edit it. CR / LEAVE / NH / ON DUTY cells are directly editable.</p>
             <table className="w-full border-collapse text-[11.5px] mb-0" style={{WebkitPrintColorAdjust:'exact', printColorAdjust:'exact'}}>
               <tbody>
                 <tr>
                   <td colSpan={workOrders.length*5+5} className="border border-[#12213D] p-0">
                     <div className="flex">
                       <div className="flex-1 flex items-center justify-center font-bold text-[13px] py-2 px-4 border-r border-[#12213D]">
-                        <InlineEdit value={tsHdr.title} onChange={v=>updHdr('title',v)} className="font-bold text-[13px] text-center w-full" />
+                        <InlineEdit disabled={monthLocked} value={tsHdr.title} onChange={v=>updHdr('title',v)} className="font-bold text-[13px] text-center w-full" />
                       </div>
                       <div className="text-[10.5px] p-2 grid grid-cols-2 gap-x-3">
                         <span className="font-semibold">Section</span>
-                        <InlineEdit value={tsHdr.section} onChange={v=>updHdr('section',v)} />
+                        <InlineEdit disabled={monthLocked} value={tsHdr.section} onChange={v=>updHdr('section',v)} />
                         <span className="font-semibold">Sec. Code</span>
-                        <InlineEdit value={tsHdr.secCode} onChange={v=>updHdr('secCode',v)} />
+                        <InlineEdit disabled={monthLocked} value={tsHdr.secCode} onChange={v=>updHdr('secCode',v)} />
                         <span className="font-semibold">Consignee Code</span>
-                        <InlineEdit value={tsHdr.consignee} onChange={v=>updHdr('consignee',v)} />
+                        <InlineEdit disabled={monthLocked} value={tsHdr.consignee} onChange={v=>updHdr('consignee',v)} />
                       </div>
                     </div>
                   </td>
@@ -1082,7 +1286,9 @@ export function AttendanceTimesheet() {
                           <td className="border border-[#D8D3C4] p-1 font-bold text-center text-[10px]">{wo}</td>
                         </React.Fragment>
                       ))}
-                      <td className="border border-[#D8D3C4] p-1 font-bold text-center text-[10px]">{tsHdr.dutyWorkOrder}</td>
+                      <td className="border border-[#D8D3C4] p-1 font-bold text-center text-[10px]">
+                        <InlineEdit disabled={monthLocked} value={tsHdr.dutyWorkOrder} onChange={v=>updHdr('dutyWorkOrder',v)} className="text-center font-bold text-[10px]" />
+                      </td>
                     </tr>
                     <tr className="bg-[#EFECDF] text-[10.5px]">
                       <td className="border border-[#D8D3C4] p-0.5"/><td className="border border-[#D8D3C4] p-0.5"/><td className="border border-[#D8D3C4] p-0.5"/>
@@ -1112,15 +1318,17 @@ export function AttendanceTimesheet() {
                             const isThis=wo===wo2;
                             return (
                               <React.Fragment key={wo2}>
-                                <td className={TD_TS}>{isThis?<TsCell val={tv.cr} computed={tc.crHrs} onChange={v=>setTsOv(e.id,'cr',v)} onReset={()=>setTsOv(e.id,'cr',tc.crHrs)}/>:''}</td>
-                                <td className={TD_TS}>{isThis?<TsCell val={tv.leave} computed={tc.leaveHrs} onChange={v=>setTsOv(e.id,'leave',v)} onReset={()=>setTsOv(e.id,'leave',tc.leaveHrs)}/>:''}</td>
-                                <td className={TD_TS}>{isThis?<TsCell val={tv.nh} computed={tc.nhHrs} onChange={v=>setTsOv(e.id,'nh',v)} onReset={()=>setTsOv(e.id,'nh',tc.nhHrs)}/>:''}</td>
-                                <td className={TD_TS}>{isThis?<TsCell val={tv.duty} computed={tc.dutyHrs} onChange={v=>setTsOv(e.id,'duty',v)} onReset={()=>setTsOv(e.id,'duty',tc.dutyHrs)}/>:''}</td>
+                                <td className={TD_TS}>{isThis?<TsCell disabled={monthLocked} val={tv.cr} computed={tc.crHrs} onChange={v=>setTsOv(e.id,'cr',v)} onReset={()=>clearTsOv(e.id,'cr')}/>:''}</td>
+                                <td className={TD_TS}>{isThis?<TsCell disabled={monthLocked} val={tv.leave} computed={tc.leaveHrs} onChange={v=>setTsOv(e.id,'leave',v)} onReset={()=>clearTsOv(e.id,'leave')}/>:''}</td>
+                                <td className={TD_TS}>{isThis?<TsCell disabled={monthLocked} val={tv.nh} computed={tc.nhHrs} onChange={v=>setTsOv(e.id,'nh',v)} onReset={()=>clearTsOv(e.id,'nh')}/>:''}</td>
+                                <td className={TD_TS}>{isThis?<TsCell disabled={monthLocked} val={tv.duty} computed={tc.dutyHrs} onChange={v=>setTsOv(e.id,'duty',v)} onReset={()=>clearTsOv(e.id,'duty')}/>:''}</td>
                                 <td className={TD_NE}>{isThis?tv.lncod:''}</td>
                               </React.Fragment>
                             );
                           })}
-                          <td className={TD_NE}>{tv.hours}</td>
+                          <td className={cn(TD_NE, tv.isNegative && "bg-red-50 text-[#B23A2E] font-bold")} title={tv.isNegative ? 'Deductions exceed Month Duty Hours!' : undefined}>
+                            {tv.hours}{tv.isNegative && ' ⚠'}
+                          </td>
                           <td className="border border-[#D8D3C4] p-1 text-center font-semibold text-[11.5px]">{tv.total}</td>
                         </tr>
                       );
@@ -1143,7 +1351,7 @@ export function AttendanceTimesheet() {
               );
             })}
 
-            {/* Grand Summary table */}
+            {/* Grand Summary table — properly tracked per category AND per work order */}
             {(()=>{
               type GS2={cr:number;leave:number;nh:number;duty:number;lncod:number;hours:number};
               const gs2:Record<string,GS2>={};
@@ -1152,10 +1360,17 @@ export function AttendanceTimesheet() {
               let grandTot2=0;
               const sumRows=tsCatOrder.map(cat=>{
                 const cr=tsEmployees.filter(e=>e.category===cat);
-                const cs:GS2={cr:0,leave:0,nh:0,duty:0,lncod:0,hours:0};
+                const csByWo:Record<string,GS2>={};
+                workOrders.forEach(wo=>{csByWo[wo]={cr:0,leave:0,nh:0,duty:0,lncod:0,hours:0};});
                 let ct=0; let chours=0;
-                cr.forEach(e=>{const tv=getTsVals(e,days.length);ct+=tv.total;chours+=tv.hours;grandTot2+=tv.total;grandHoursTot+=tv.hours;const wo=e.workOrder;if(gs2[wo]){gs2[wo].cr+=tv.cr;gs2[wo].leave+=tv.leave;gs2[wo].nh+=tv.nh;gs2[wo].duty+=tv.duty;gs2[wo].lncod+=tv.lncod;gs2[wo].hours+=tv.hours;}cs.cr+=tv.cr;cs.leave+=tv.leave;cs.nh+=tv.nh;cs.duty+=tv.duty;cs.lncod+=tv.lncod;cs.hours+=tv.hours;});
-                return {cat,cs,ct,chours};
+                cr.forEach(e=>{
+                  const tv=getTsVals(e,days.length);
+                  ct+=tv.total; chours+=tv.hours; grandTot2+=tv.total; grandHoursTot+=tv.hours;
+                  const wo=e.workOrder;
+                  if(gs2[wo]){gs2[wo].cr+=tv.cr;gs2[wo].leave+=tv.leave;gs2[wo].nh+=tv.nh;gs2[wo].duty+=tv.duty;gs2[wo].lncod+=tv.lncod;gs2[wo].hours+=tv.hours;}
+                  if(csByWo[wo]){csByWo[wo].cr+=tv.cr;csByWo[wo].leave+=tv.leave;csByWo[wo].nh+=tv.nh;csByWo[wo].duty+=tv.duty;csByWo[wo].lncod+=tv.lncod;csByWo[wo].hours+=tv.hours;}
+                });
+                return {cat,csByWo,ct,chours};
               });
               return (
                 <table className="w-full border-collapse text-[11.5px] mt-4" style={{WebkitPrintColorAdjust:'exact', printColorAdjust:'exact'}}>
@@ -1191,14 +1406,14 @@ export function AttendanceTimesheet() {
                     </tr>
                   </thead>
                   <tbody>
-                    {sumRows.map(({cat,cs,ct,chours})=>(
+                    {sumRows.map(({cat,csByWo,ct,chours})=>(
                       <tr key={cat} className="italic text-[11px]">
                         <td className="border border-[#D8D3C4] p-1 text-center font-semibold not-italic">{cat}</td>
                         <td className={TD_NE}>{catCodes[cat]??''}</td>
                         {workOrders.map(wo=>(
                           <React.Fragment key={wo}>
                             {(['cr','leave','nh','duty','lncod'] as const).map(k=>(
-                              <td key={k} className={TD_NE}>{cs[k]??0}</td>
+                              <td key={k} className={TD_NE}>{csByWo[wo]?.[k]??0}</td>
                             ))}
                           </React.Fragment>
                         ))}
@@ -1227,11 +1442,11 @@ export function AttendanceTimesheet() {
             <div className="mt-8 flex justify-between items-end border-t border-[#D8D3C4] pt-4" style={{fontFamily:'IBM Plex Mono,monospace'}}>
               <div className="text-[11px] text-[#3C4A66]">
                 <div>Date: _______________</div>
-                <div className="mt-1">Place: <InlineEdit value={tsHdr.place} onChange={v=>updHdr('place',v)} /></div>
+                <div className="mt-1">Place: <InlineEdit disabled={monthLocked} value={tsHdr.place} onChange={v=>updHdr('place',v)} /></div>
               </div>
               <div className="text-center text-[11px] text-[#12213D]">
                 <div className="mt-8 w-44 border-t border-[#12213D] pt-1">
-                  <InlineEdit value={tsHdr.signatory} onChange={v=>updHdr('signatory',v)} className="font-semibold" />
+                  <InlineEdit disabled={monthLocked} value={tsHdr.signatory} onChange={v=>updHdr('signatory',v)} className="font-semibold" />
                 </div>
                 <div className="text-[10px] text-[#3C4A66]">Signature &amp; Stamp</div>
               </div>
@@ -1317,7 +1532,7 @@ export function AttendanceTimesheet() {
                     // Always regenerate ID so import is treated as fresh data
                     return { ...e, id: crypto.randomUUID(), status: s.slice(0, nd.length), category: e.category || '' };
                   });
-                  setEmployees(sortByCategory(aligned, catCodes));
+                  mutateEmployees(() => sortByCategory(aligned, catCodes));
                   alert('Import successful. Will auto-save shortly.');
                   setShowImport(false);
                   setImportData(null);

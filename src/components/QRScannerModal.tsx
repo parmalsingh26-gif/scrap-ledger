@@ -99,7 +99,10 @@ export function QRScannerModal({ onScanSuccess, onClose }: QRScannerModalProps) 
 
   const handleRetry = () => {
     setScanned(null);
-    if (activeCameraId) startScanner(activeCameraId);
+    // Wait for React to restore the visible scanner container before restarting Html5Qrcode
+    requestAnimationFrame(() => {
+      if (activeCameraId) startScanner(activeCameraId);
+    });
   };
 
   return createPortal(
@@ -167,8 +170,8 @@ export function QRScannerModal({ onScanSuccess, onClose }: QRScannerModalProps) 
         {/* Scanner Viewport */}
         <div style={{ padding: '20px', display: 'flex', flexDirection: 'column', gap: '16px' }}>
 
-          {!scanned && !error && (
-            <>
+          {/* Keep scanner container mounted (hidden when scanned/error) so Dobara Scan never fails */}
+          <div style={{ display: !scanned && !error ? 'flex' : 'none', flexDirection: 'column', gap: '16px' }}>
               {/* Scanner box */}
               <div style={{ position: 'relative', borderRadius: '16px', overflow: 'hidden', background: '#000' }}>
                 <div id={containerId} style={{ width: '100%' }} />
@@ -234,8 +237,7 @@ export function QRScannerModal({ onScanSuccess, onClose }: QRScannerModalProps) 
                   ))}
                 </div>
               )}
-            </>
-          )}
+          </div>
 
           {/* Error State */}
           {error && (

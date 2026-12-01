@@ -28,7 +28,7 @@ export function ProtectedView({ children }: { children: ReactNode }) {
           <Lock className="w-6 h-6" />
         </div>
         <h2 className="text-xl font-bold text-gray-900 mb-2">Restricted Access</h2>
-        <p className="text-sm text-gray-500 mb-6">Enter Admin PIN to unlock this section. (Default: 1234)</p>
+        <p className="text-sm text-gray-500 mb-6">Enter your 4-digit Admin PIN to unlock this section.</p>
         
         <form onSubmit={handleSubmit} className="space-y-4">
           <div>

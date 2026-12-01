@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { db, useLiveQuery } from '../db/db';
 import { ProtectedView } from '../components/ProtectedView';
 import { useAuth } from '../components/AuthProvider';
@@ -34,6 +34,51 @@ export function AdminSettings() {
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [passwordStatus, setPasswordStatus] = useState('');
+
+  // Recycle Bin & Audit Log states
+  const [trashItems, setTrashItems] = useState<any[]>([]);
+  const [auditLogs, setAuditLogs] = useState<any[]>([]);
+  const [opsTab, setOpsTab] = useState<'trash' | 'audit'>('trash');
+  const [opsLoading, setOpsLoading] = useState(false);
+
+  const loadGovernanceData = async () => {
+    setOpsLoading(true);
+    try {
+      const [t, a] = await Promise.all([
+        db.trash.toArray().catch(() => []),
+        db.auditLogs.toArray(80).catch(() => [])
+      ]);
+      setTrashItems(Array.isArray(t) ? t : []);
+      setAuditLogs(Array.isArray(a) ? a : []);
+    } finally {
+      setOpsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadGovernanceData();
+  }, []);
+
+  const handleRestoreTrash = async (id: string) => {
+    try {
+      await db.trash.restore(id);
+      await loadGovernanceData();
+      setDbStatus('✅ Item restored from Recycle Bin!');
+      setTimeout(() => setDbStatus(''), 3000);
+    } catch {
+      setDbStatus('Error restoring item from Recycle Bin.');
+    }
+  };
+
+  const handlePermanentDeleteTrash = async (id: string) => {
+    if (!confirm('Permanently delete this item from Recycle Bin?')) return;
+    try {
+      await db.trash.permanentDelete(id);
+      setTrashItems(prev => prev.filter(x => x._id !== id));
+    } catch {
+      setDbStatus('Error deleting item.');
+    }
+  };
   
   const { updatePin, changePassword, updateNotebookPin } = useAuth();
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -73,7 +118,7 @@ export function AdminSettings() {
     await db.items.update(editingItemId, {
       name: editItemName,
       categoryId: Number(editCategoryId),
-      hsnCode: editItemHsn || undefined
+      hsnCode: editItemHsn.trim() ? editItemHsn.trim() : null
     });
     setEditingItemId(null);
   };
@@ -140,36 +185,21 @@ export function AdminSettings() {
 
   const handleExportJSON = async () => {
     try {
-      const exCats = await db.categories.toArray();
-      const exItems = await db.items.toArray();
-      const exUnits = await db.units.toArray();
-      const exIn = await db.inwardEntries.toArray();
-      const exOut = await db.outwardEntries.toArray();
-      const exBal = await db.inventoryBalances.toArray();
-      
-      const payload = {
-         categories: exCats,
-         items: exItems,
-         units: exUnits,
-         inwardEntries: exIn,
-         outwardEntries: exOut,
-         inventoryBalances: exBal,
-         timestamp: new Date().toISOString()
-      };
-      
-      const blob = new Blob([JSON.stringify(payload, null, 2)], {type: "application/json"});
+      const payload = await db.fullBackupExport();
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
       link.href = url;
-      link.download = `ScrapYardDB_Backup_${new Date().toISOString().split('T')[0]}.json`;
+      link.download = `ScrapYardDB_FullBackup_${new Date().toISOString().split('T')[0]}.json`;
       document.body.appendChild(link);
       link.click();
       link.remove();
-      setDbStatus('Backup exported successfully.');
-      setTimeout(() => setDbStatus(''), 3000);
+      URL.revokeObjectURL(url);
+      setDbStatus('✅ Full database backup exported successfully (all modules included).');
+      setTimeout(() => setDbStatus(''), 3500);
     } catch (err) {
-       console.error("Export error", err);
-       setDbStatus('Error exporting backup.');
+      console.error("Export error", err);
+      setDbStatus('Error exporting backup.');
     }
   };
   
@@ -177,7 +207,7 @@ export function AdminSettings() {
     const file = e.target.files?.[0];
     if (!file) return;
     
-    if (!confirm('WARNING: Importing a backup will completely overwrite your existing database. Continue?')) {
+    if (!confirm('WARNING: Importing a backup will completely overwrite your existing database collections present in this file. Continue?')) {
        e.target.value = '';
        return;
     }
@@ -186,30 +216,17 @@ export function AdminSettings() {
     reader.onload = async (ev) => {
       try {
         const payload = JSON.parse(ev.target?.result as string);
-        if (!payload.categories || !payload.items) throw new Error("Invalid backup format");
-        
-        await db.transaction('rw', [db.categories, db.items, db.units, db.inwardEntries, db.outwardEntries, db.inventoryBalances], async () => {
-           await db.categories.clear();
-           await db.items.clear();
-           await db.units.clear();
-           await db.inwardEntries.clear();
-           await db.outwardEntries.clear();
-           await db.inventoryBalances.clear();
-           
-           if(payload.categories.length) await db.categories.bulkAdd(payload.categories);
-           if(payload.items.length) await db.items.bulkAdd(payload.items);
-           if(payload.units.length) await db.units.bulkAdd(payload.units);
-           if(payload.inwardEntries.length) await db.inwardEntries.bulkAdd(payload.inwardEntries);
-           if(payload.outwardEntries.length) await db.outwardEntries.bulkAdd(payload.outwardEntries);
-           if(payload.inventoryBalances?.length) await db.inventoryBalances.bulkAdd(payload.inventoryBalances);
-        });
-        
-        setDbStatus('Backup restored successfully!');
+        if (!payload.categories && !payload.items && !payload.contracts && !payload.bvpScrapEntries) {
+          throw new Error("Invalid backup format");
+        }
+        await db.fullBackupRestore(payload);
+        setDbStatus('✅ Backup restored successfully! Refreshing data...');
+        await loadGovernanceData();
       } catch (err) {
-         console.error("Import error", err);
-         setDbStatus('Error restoring backup. Invalid file format.');
+        console.error("Import error", err);
+        setDbStatus('Error restoring backup. Invalid file format or server error.');
       }
-      if(fileInputRef.current) fileInputRef.current.value = '';
+      if (fileInputRef.current) fileInputRef.current.value = '';
     };
     reader.readAsText(file);
   };
@@ -676,6 +693,100 @@ export function AdminSettings() {
             </div>
           </div>
 
+        </div>
+
+        {/* RECYCLE BIN & AUDIT TRAIL SECTION */}
+        <div className="glass-panel rounded-2xl shadow-sm border border-outline-variant/20 overflow-hidden">
+          <div className="px-6 py-4 border-b border-outline-variant/20 bg-surface-variant/30 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <span className="material-symbols-outlined text-primary">history_edu</span>
+              <h3 className="font-headline-md text-[18px] text-on-surface">Recycle Bin &amp; Audit Trail</h3>
+            </div>
+            <div className="flex items-center gap-2">
+              <div className="flex gap-1 bg-white/70 p-1 rounded-xl border border-outline-variant/20">
+                <button
+                  onClick={() => setOpsTab('trash')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${opsTab === 'trash' ? 'bg-primary text-white shadow-sm' : 'text-on-surface-variant hover:text-on-surface'}`}
+                >
+                  🗑️ Recycle Bin ({trashItems.length})
+                </button>
+                <button
+                  onClick={() => setOpsTab('audit')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${opsTab === 'audit' ? 'bg-primary text-white shadow-sm' : 'text-on-surface-variant hover:text-on-surface'}`}
+                >
+                  📜 Audit Logs ({auditLogs.length})
+                </button>
+              </div>
+              <button
+                onClick={loadGovernanceData}
+                className="p-2 rounded-xl bg-white border border-outline-variant/30 text-on-surface-variant hover:text-primary transition-colors"
+                title="Refresh"
+              >
+                <span className={`material-symbols-outlined text-[18px] ${opsLoading ? 'animate-spin' : ''}`}>refresh</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="p-6 max-h-[380px] overflow-y-auto">
+            {opsTab === 'trash' ? (
+              trashItems.length === 0 ? (
+                <p className="text-sm text-outline text-center py-8 italic">Recycle Bin khali hai — deleted entries yahan restore ke liye save hoti hain.</p>
+              ) : (
+                <div className="space-y-2">
+                  {trashItems.map((t) => (
+                    <div key={t._id} className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-xl bg-white/70 border border-outline-variant/20">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-full bg-red-50 text-red-700 border border-red-200">{t.collection}</span>
+                          <span className="font-semibold text-sm text-on-surface truncate">{t.label || t.recordId}</span>
+                        </div>
+                        <p className="text-[11px] text-outline mt-0.5">
+                          Deleted by {t.deletedBy || 'admin'} · {t.deletedAt ? new Date(t.deletedAt).toLocaleString('en-IN') : ''}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          onClick={() => handleRestoreTrash(t._id)}
+                          className="px-3 py-1.5 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-bold hover:bg-emerald-100 transition-colors"
+                        >
+                          ↩ Restore
+                        </button>
+                        <button
+                          onClick={() => handlePermanentDeleteTrash(t._id)}
+                          className="px-2.5 py-1.5 rounded-lg bg-red-50 text-red-600 border border-red-200 text-xs font-semibold hover:bg-red-100 transition-colors"
+                        >
+                          Delete Forever
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )
+            ) : (
+              auditLogs.length === 0 ? (
+                <p className="text-sm text-outline text-center py-8 italic">Abhi koi audit log record nahi hai.</p>
+              ) : (
+                <div className="space-y-2">
+                  {auditLogs.map((log) => (
+                    <div key={log._id} className="flex items-center justify-between gap-3 p-2.5 rounded-xl bg-white/70 border border-outline-variant/20 text-xs">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span className={`px-2 py-0.5 rounded-full font-bold text-[10px] ${
+                          log.action === 'CREATE' ? 'bg-emerald-100 text-emerald-700' :
+                          log.action === 'DELETE' ? 'bg-red-100 text-red-700' :
+                          log.action === 'RESTORE' ? 'bg-blue-100 text-blue-700' :
+                          'bg-amber-100 text-amber-800'
+                        }`}>{log.action}</span>
+                        <span className="font-semibold text-on-surface truncate">{log.summary || `${log.collection} #${log.recordId}`}</span>
+                      </div>
+                      <span className="text-outline whitespace-nowrap text-[11px]">
+                        {log.user || 'admin'} · {log.timestamp ? new Date(log.timestamp).toLocaleString('en-IN') : ''}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )
+            )}
+          </div>
         </div>
       </div>
     </ProtectedView>

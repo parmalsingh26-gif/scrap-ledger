@@ -23,9 +23,19 @@ const pk = (bid: string, idx: number) => `nb_pg_${bid}_${idx}`;
 function loadBooks(): NbBook[] {
   try { return JSON.parse(localStorage.getItem(BOOKS_KEY) || '[]'); } catch { return []; }
 }
-function saveBooks(b: NbBook[]) { localStorage.setItem(BOOKS_KEY, JSON.stringify(b)); }
+function saveBooks(b: NbBook[]) {
+  try { localStorage.setItem(BOOKS_KEY, JSON.stringify(b)); } catch (e) { console.warn('Notebook saveBooks storage full', e); }
+}
 function loadPageData(bid: string, idx: number): string | null { return localStorage.getItem(pk(bid, idx)); }
-function savePageData(bid: string, idx: number, data: string) { localStorage.setItem(pk(bid, idx), data); }
+function savePageData(bid: string, idx: number, data: string): boolean {
+  try {
+    localStorage.setItem(pk(bid, idx), data);
+    return true;
+  } catch (e) {
+    console.warn('Notebook localStorage quota exceeded', e);
+    return false;
+  }
+}
 function deleteBookPages(b: NbBook) {
   for (let i = 0; i < b.pageCount; i++) localStorage.removeItem(pk(b.id, i));
 }
@@ -110,9 +120,17 @@ export function NoteBook() {
 
   const book = books.find(b => b.id === bookId) ?? null;
 
+  const [storageWarning, setStorageWarning] = useState(false);
+
   const doSave = useCallback(() => {
     if (!canvasRef.current || !bookId) return;
-    savePageData(bookId, pgIdx, canvasRef.current.toDataURL('image/png'));
+    // Prefer compact WebP (much smaller than PNG) with PNG fallback
+    let dataUrl = canvasRef.current.toDataURL('image/webp', 0.85);
+    if (!dataUrl.startsWith('data:image/webp')) {
+      dataUrl = canvasRef.current.toDataURL('image/png');
+    }
+    const ok = savePageData(bookId, pgIdx, dataUrl);
+    setStorageWarning(!ok);
   }, [bookId, pgIdx]);
 
   const loadCanvas = useCallback(() => {
@@ -136,7 +154,12 @@ export function NoteBook() {
     setActiveText(null);
   }, [bookId, pgIdx, book]);
 
-  useEffect(() => { loadCanvas(); }, [loadCanvas]);
+  // Reload canvas when unlocked as well (fixes blank canvas right after PIN unlock!)
+  useEffect(() => {
+    if (isNotebookUnlocked) {
+      loadCanvas();
+    }
+  }, [loadCanvas, isNotebookUnlocked]);
 
   function getXY(e: React.MouseEvent | React.TouchEvent) {
     const r = canvasRef.current!.getBoundingClientRect();
@@ -311,6 +334,11 @@ export function NoteBook() {
   return (
     <div className="nb-wrapper">
       {/* ── Header ── */}
+      {storageWarning && (
+        <div className="bg-amber-100 border-b border-amber-300 text-amber-900 px-4 py-2 text-xs font-semibold text-center">
+          ⚠️ Browser storage full hai — purane unused pages ya books clear karein taaki naye drawings save ho sakein.
+        </div>
+      )}
       <div className="nb-header">
         <button className="nb-books-btn" onClick={() => setShowBooks(true)}>
           <span className="nb-book-dot" style={{ background: book?.coverColor ?? '#888' }} />

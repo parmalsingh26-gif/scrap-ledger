@@ -1,6 +1,32 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import mcrData from '../../Material_Condemnation_Report.json';
 import { getStatus, RowStatus, StatusBadge } from '../pages/McrView';
+import { API_BASE, authFetch } from '../lib/apiClient';
+
+/** Robust parser for DD/MM/YYYY, DD.MM.YYYY, DD-MM-YYYY, YYYY-MM-DD (and 2-digit years) */
+function parseMcrDate(d: string | null | undefined): { ts: number; year: string; monthIdx: number } | null {
+  if (!d) return null;
+  const first = String(d).split(/[&,]/)[0].trim();
+  const parts = first.split(/[\/\-\.]/).map(s => s.trim()).filter(Boolean);
+  if (parts.length !== 3) return null;
+  let y: number, m: number, day: number;
+  if (parts[0].length === 4) {
+    // YYYY-MM-DD
+    y = parseInt(parts[0], 10);
+    m = parseInt(parts[1], 10);
+    day = parseInt(parts[2], 10);
+  } else {
+    // DD/MM/YYYY or DD/MM/YY
+    day = parseInt(parts[0], 10);
+    m = parseInt(parts[1], 10);
+    y = parseInt(parts[2], 10);
+    if (y < 100) y += 2000;
+  }
+  if (!y || !m || !day || m < 1 || m > 12 || day < 1 || day > 31) return null;
+  const ts = new Date(y, m - 1, day).getTime();
+  if (Number.isNaN(ts)) return null;
+  return { ts, year: String(y), monthIdx: m - 1 };
+}
 
 // Need the row types here as well
 interface AnyRow {
@@ -19,10 +45,8 @@ interface AnyRow {
   _isNew?: boolean;
 }
 
-const API_BASE = import.meta.env.PROD ? '/api' : 'http://localhost:5001/api';
-
 async function mcrApi(path: string) {
-  const res = await fetch(`${API_BASE}${path}`);
+  const res = await authFetch(`${API_BASE}${path}`);
   if (!res.ok) throw new Error(`API error`);
   return res.json();
 }
@@ -46,7 +70,10 @@ export function McrSummary() {
             mcrApi(`/mcr/${sec}/edits`).catch(() => ({}))
           ]);
           allExtras = [...allExtras, ...ext.map((x: any) => ({ ...x, section: sec }))];
-          allEdits = { ...allEdits, ...edt };
+          // Namespace edits by section:id to avoid cross-section ID collisions
+          Object.entries(edt || {}).forEach(([rid, val]) => {
+            allEdits[`${sec}:${rid}`] = val;
+          });
         }
         setCloudData({ extras: allExtras, edits: allEdits });
       } catch (e) {
@@ -65,7 +92,7 @@ export function McrSummary() {
     const mpBase = (mcrData.mAndPItem as any[]).map(r => ({ ...r, section: 'mp' }));
 
     let baseRows = [...lotBase, ...coachBase, ...wtaBase, ...mpBase];
-    baseRows = baseRows.map(r => ({ ...r, ...(cloudData.edits[r.id] || {}) }));
+    baseRows = baseRows.map(r => ({ ...r, ...(cloudData.edits[`${r.section}:${r.id}`] || {}) }));
     
     const combined = [...baseRows, ...cloudData.extras];
     return combined.map(r => {
@@ -137,13 +164,10 @@ function OverviewView({ rows }: { rows: AnyRow[] }) {
   const purchasers = new Set(rows.map(r => (r.purchaser || '').trim().toUpperCase()).filter(Boolean)).size;
   
   // Pending lots sorted by auction date oldest
-  const parseDate = (d: string) => {
-    if (!d) return 0;
-    const parts = d.split(/[\/\-\.]/);
-    if (parts.length === 3) return new Date(`${parts[2]}-${parts[1]}-${parts[0]}`).getTime();
-    return 0;
-  };
-  const topPending = rows.filter(r => r.status === 'pending' && r.eAuctionDate).sort((a, b) => parseDate(a.eAuctionDate!) - parseDate(b.eAuctionDate!)).slice(0, 5);
+  const topPending = rows
+    .filter(r => r.status === 'pending' && r.eAuctionDate)
+    .sort((a, b) => (parseMcrDate(a.eAuctionDate)?.ts || 0) - (parseMcrDate(b.eAuctionDate)?.ts || 0))
+    .slice(0, 5);
 
   return (
     <div className="space-y-6 animate-fade-in">
@@ -236,28 +260,28 @@ function LotWiseView({ rows }: { rows: AnyRow[] }) {
 
 // 3. Month-Wise
 function MonthWiseView({ rows }: { rows: AnyRow[] }) {
-  const [year, setYear] = useState('2023');
+  const availableYears = useMemo(() => {
+    const yrs = new Set<string>([String(new Date().getFullYear())]);
+    rows.forEach(r => {
+      [r.date, r.eAuctionDate, r.deliveryDate].forEach(d => {
+        const p = parseMcrDate(d);
+        if (p && Number(p.year) >= 2015 && Number(p.year) <= 2040) yrs.add(p.year);
+      });
+    });
+    return Array.from(yrs).sort().reverse();
+  }, [rows]);
+
+  const [year, setYear] = useState(() => availableYears[0] || String(new Date().getFullYear()));
   const [type, setType] = useState<'condn' | 'auction' | 'delivery'>('auction');
 
   const months = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
-  
-  const getMonthStr = (d: string | null | undefined) => {
-    if (!d) return null;
-    const parts = d.split(/[\/\-\.]/);
-    if (parts.length === 3) {
-      let y = parts[2];
-      if (y.length === 2) y = '20' + y;
-      if (y === year) return parseInt(parts[1], 10) - 1; // 0-11
-    }
-    return null;
-  };
 
   const data = useMemo(() => {
     const counts = new Array(12).fill(0);
     rows.forEach(r => {
-      let d = type === 'condn' ? r.date : type === 'auction' ? r.eAuctionDate : r.deliveryDate;
-      const m = getMonthStr(d);
-      if (m !== null && m >= 0 && m < 12) counts[m]++;
+      const d = type === 'condn' ? r.date : type === 'auction' ? r.eAuctionDate : r.deliveryDate;
+      const p = parseMcrDate(d);
+      if (p && p.year === year) counts[p.monthIdx]++;
     });
     return counts;
   }, [rows, year, type]);
@@ -268,7 +292,7 @@ function MonthWiseView({ rows }: { rows: AnyRow[] }) {
     <div className="space-y-6 animate-fade-in">
       <div className="flex gap-4 items-center">
         <select value={year} onChange={e => setYear(e.target.value)} className="bg-white border px-3 py-2 rounded-xl text-sm font-bold focus:outline-primary">
-          {['2022', '2023', '2024', '2025', '2026'].map(y => <option key={y} value={y}>{y}</option>)}
+          {availableYears.map(y => <option key={y} value={y}>{y}</option>)}
         </select>
         <select value={type} onChange={e => setType(e.target.value as any)} className="bg-white border px-3 py-2 rounded-xl text-sm font-bold focus:outline-primary">
           <option value="condn">Condemnation Month</option>
@@ -402,26 +426,15 @@ function DateReportView({ rows }: { rows: AnyRow[] }) {
   const [toDate, setToDate] = useState('');
   const [dateType, setDateType] = useState<'condn' | 'auction' | 'delivery'>('auction');
 
-  const parseDateStr = (d: string | null | undefined) => {
-    if (!d) return 0;
-    const parts = d.split(/[\/\-\.]/);
-    if (parts.length === 3) {
-      let y = parts[2];
-      if (y.length === 2) y = '20' + y;
-      return new Date(`${y}-${parts[1]}-${parts[0]}`).getTime();
-    }
-    return 0;
-  };
-
   const filtered = useMemo(() => {
     if (!fromDate || !toDate) return [];
-    const fromTs = new Date(fromDate).getTime();
-    const toTs = new Date(toDate).getTime();
-    
+    const fromTs = new Date(fromDate + 'T00:00:00').getTime();
+    const toTs = new Date(toDate + 'T23:59:59').getTime();
+
     return rows.filter(r => {
-      let d = dateType === 'condn' ? r.date : dateType === 'auction' ? r.eAuctionDate : r.deliveryDate;
-      const ts = parseDateStr(d);
-      return ts >= fromTs && ts <= toTs;
+      const d = dateType === 'condn' ? r.date : dateType === 'auction' ? r.eAuctionDate : r.deliveryDate;
+      const parsed = parseMcrDate(d);
+      return parsed ? parsed.ts >= fromTs && parsed.ts <= toTs : false;
     });
   }, [rows, fromDate, toDate, dateType]);
 
@@ -493,28 +506,17 @@ function DateReportView({ rows }: { rows: AnyRow[] }) {
 
 // 8. Timeline (Overdue alerts)
 function TimelineView({ rows }: { rows: AnyRow[] }) {
-  const parseDateTs = (d: string | null | undefined) => {
-    if (!d) return 0;
-    const parts = d.split(/[\/\-\.]/);
-    if (parts.length === 3) {
-      let y = parts[2];
-      if (y.length === 2) y = '20' + y;
-      return new Date(`${y}-${parts[1]}-${parts[0]}`).getTime();
-    }
-    return 0;
-  };
-
-  const now = Date.now();
   const ONE_DAY = 1000 * 60 * 60 * 24;
 
   const overdueLots = useMemo(() => {
+    const now = Date.now();
     const pending = rows.filter(r => r.status === 'pending' && r.eAuctionDate);
     return pending.map(r => {
-      const ts = parseDateTs(r.eAuctionDate);
+      const ts = parseMcrDate(r.eAuctionDate)?.ts || 0;
       const daysOverdue = ts ? Math.floor((now - ts) / ONE_DAY) : 0;
       return { ...r, daysOverdue };
     }).filter(r => r.daysOverdue >= 0).sort((a, b) => b.daysOverdue - a.daysOverdue);
-  }, [rows, now]);
+  }, [rows]);
 
   const critical = overdueLots.filter(r => r.daysOverdue > 180);
   const warning = overdueLots.filter(r => r.daysOverdue > 90 && r.daysOverdue <= 180);

@@ -1,10 +1,31 @@
-import { useState, useMemo, useRef } from 'react';
+import { useState, useMemo, useRef, useEffect } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { createPortal } from 'react-dom';
 import { db, useLiveQuery, type InwardEntry, type OutwardEntry } from '../db/db';
 import { EditInwardModal } from '../components/EditInwardModal';
 import { EditOutwardModal } from '../components/EditOutwardModal';
+import { LotQRModal, type LotQRData } from '../components/LotQRModal';
 import { useAuth } from '../components/AuthProvider';
 import { format, startOfDay, endOfDay, startOfMonth, endOfMonth, startOfYear, endOfYear, isWithinInterval, parseISO } from 'date-fns';
+import ExcelJS from 'exceljs';
+import jsPDF from 'jspdf';
+import autoTable from 'jspdf-autotable';
+import {
+  THEME,
+  todaySlug,
+  fmtINR,
+  xlFill,
+  addExcelBanner,
+  addExcelKpiStrip,
+  styleExcelHeaderRow,
+  styleExcelDataRow,
+  styleExcelTotalRow,
+  configureExcelPrint,
+  downloadWorkbook,
+  drawPdfHeader,
+  drawPdfKpiCards,
+  stampPdfFooters,
+} from '../utils/exportTheme';
 
 type TabType = 'all' | 'inward' | 'outward';
 type FilterType = 'daily' | 'monthly' | 'yearly';
@@ -119,7 +140,264 @@ function exportToCSV(
   URL.revokeObjectURL(url);
 }
 
-function printAsPDF(
+async function exportToExcel(
+  entries: CombinedEntry[],
+  itemMap: Map<number | undefined, any>,
+  unitMap: Map<number | undefined, string>,
+  filterLabel: string
+) {
+  const wb = new ExcelJS.Workbook();
+  const outward = entries.filter(e => e._type === 'OUTWARD');
+  const inward = entries.filter(e => e._type === 'INWARD');
+
+  const calcOutValue = (out: OutwardEntry): { rate: number; tax: number; total: number } => {
+    const rate = Number(out.rate) || 0;
+    const base = rate * (Number(out.quantity) || 0);
+    const gst = base * ((Number(out.gstRate) || 0) / 100);
+    const tcs = out.tcsApplied ? (base + gst) * 0.01 : 0;
+    const tax = +(gst + tcs).toFixed(2);
+    const total = Number(out.totalAmount) || +(base + tax).toFixed(2);
+    return { rate, tax, total };
+  };
+
+  const totalOutValue = outward.reduce((sum, e) => sum + calcOutValue(e.raw as OutwardEntry).total, 0);
+  const totalInValue = inward.reduce((sum, e) => sum + (Number((e.raw as InwardEntry).totalValue) || 0), 0);
+  const pendingCount = outward.filter(e => !(e.raw as OutwardEntry).dateLotApplied).length;
+
+  // ── Sheet 1: Executive Summary ─────────────────────────────────────────────
+  const sumWs = wb.addWorksheet('Executive Summary', { views: [{ state: 'frozen', ySplit: 8 }] });
+  let r = addExcelBanner(
+    sumWs,
+    `ENTRY HISTORY REPORT — ${filterLabel.toUpperCase()}`,
+    `Period: ${filterLabel} • ${entries.length} Total Entries (${inward.length} Inward, ${outward.length} Outward)`,
+    6
+  );
+
+  r = addExcelKpiStrip(sumWs, r + 1, [
+    { label: 'Total Entries', value: entries.length, colorArgb: THEME.xl.navy, bgArgb: THEME.xl.zebra },
+    { label: 'Inward Receipts', value: inward.length, colorArgb: THEME.xl.emerald, bgArgb: THEME.xl.emeraldSoft },
+    { label: 'Outward Dispatches', value: outward.length, colorArgb: THEME.xl.indigo, bgArgb: THEME.xl.totalBg },
+    { label: 'Outward Value (₹)', value: `₹${Math.round(totalOutValue).toLocaleString('en-IN')}`, colorArgb: THEME.xl.navy, bgArgb: THEME.xl.goldSoft },
+    { label: 'Inward Value (₹)', value: `₹${Math.round(totalInValue).toLocaleString('en-IN')}`, colorArgb: THEME.xl.blue, bgArgb: THEME.xl.zebra },
+    { label: 'Pending Lot Applied', value: pendingCount, colorArgb: pendingCount > 0 ? THEME.xl.rose : THEME.xl.emerald, bgArgb: pendingCount > 0 ? THEME.xl.roseSoft : THEME.xl.emeraldSoft },
+  ]);
+
+  // Unit-wise totals table
+  const unitStats = new Map<string, { inQty: number; outQty: number; inCnt: number; outCnt: number }>();
+  entries.forEach(e => {
+    const raw = e.raw as any;
+    const u = unitMap.get(raw.unitId) || 'Unit';
+    const cur = unitStats.get(u) || { inQty: 0, outQty: 0, inCnt: 0, outCnt: 0 };
+    if (e._type === 'INWARD') {
+      cur.inQty += Number(raw.quantity) || 0;
+      cur.inCnt += 1;
+    } else {
+      cur.outQty += Number(raw.quantity) || 0;
+      cur.outCnt += 1;
+    }
+    unitStats.set(u, cur);
+  });
+
+  sumWs.mergeCells(r, 1, r, 6);
+  const sec = sumWs.getCell(r, 1);
+  sec.value = 'UNIT-WISE MOVEMENT SUMMARY';
+  sec.font = { name: 'Calibri', size: 10.5, bold: true, color: { argb: THEME.xl.white } };
+  sec.fill = xlFill(THEME.xl.navyLight);
+  sec.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
+  sumWs.getRow(r).height = 23;
+  r++;
+
+  const sHdr = sumWs.getRow(r);
+  sHdr.values = ['Unit', 'Inward Entries', 'Inward Qty', 'Outward Entries', 'Outward Qty', 'Net Movement'];
+  styleExcelHeaderRow(sHdr, THEME.xl.navy, 6);
+  r++;
+
+  Array.from(unitStats.entries()).forEach(([unitName, st], idx) => {
+    const row = sumWs.getRow(r);
+    row.values = [unitName, st.inCnt, st.inQty, st.outCnt, st.outQty, { formula: `C${r}-E${r}` }];
+    styleExcelDataRow(row, idx, 6, { centerCols: [1, 2, 4], rightCols: [3, 5, 6], boldCols: [1, 6] });
+    row.getCell(3).numFmt = '#,##0.000';
+    row.getCell(5).numFmt = '#,##0.000';
+    row.getCell(6).numFmt = '+#,##0.000;-#,##0.000;0.000';
+    r++;
+  });
+
+  sumWs.columns = [{ width: 20 }, { width: 18 }, { width: 18 }, { width: 18 }, { width: 18 }, { width: 20 }];
+  configureExcelPrint(sumWs, 'landscape', 8);
+
+  // ── Sheet 2: Outward Register ──────────────────────────────────────────────
+  if (outward.length > 0) {
+    const ws = wb.addWorksheet('Outward Register', { views: [{ state: 'frozen', ySplit: 4 }] });
+    const cols = 15;
+    addExcelBanner(
+      ws,
+      `OUTWARD DISPATCH REGISTER — ${filterLabel.toUpperCase()}`,
+      `${outward.length} Dispatches • Total Value: ₹${Math.round(totalOutValue).toLocaleString('en-IN')}`,
+      cols,
+      THEME.xl.indigo
+    );
+
+    const hdr = ws.getRow(4);
+    hdr.values = [
+      'Sr', 'Date', 'Material', 'Lot No.', 'Firm Name', 'HSN', 'Qty', 'Unit',
+      'Rate (₹)', 'Tax GST+TCS (₹)', 'Total Value (₹)', 'Date Sold',
+      'Delivery Schedule', 'Final Delivery', 'Lot Applied',
+    ];
+    styleExcelHeaderRow(hdr, THEME.xl.indigo, cols);
+
+    const firstR = 5;
+    outward.forEach((entry, idx) => {
+      const out = entry.raw as OutwardEntry;
+      const item = itemMap.get(out.itemId);
+      const unitName = unitMap.get(out.unitId) || '';
+      const { rate, tax, total } = calcOutValue(out);
+
+      let deliverySchedule = '';
+      let finalDeliveryDate = formatDateSafe(out.dateDelivered);
+      if (out.deliveries && out.deliveries.length > 0) {
+        deliverySchedule = out.deliveries
+          .map(d => `${formatDateSafe(d.date)}: ${d.quantity} ${unitName}${d.isFinal ? ' [FINAL]' : ''}`)
+          .join(' | ');
+        const final = out.deliveries.find(d => d.isFinal);
+        if (final) finalDeliveryDate = formatDateSafe(final.date);
+      } else {
+        deliverySchedule = `${formatDateSafe(out.dateDelivered)}: ${out.quantity} ${unitName} [FINAL]`;
+      }
+
+      const row = ws.getRow(firstR + idx);
+      row.values = [
+        idx + 1,
+        formatDateSafe(entry.date),
+        item?.name || 'Unknown',
+        out.lotNumber || '—',
+        out.firmName || '—',
+        out.hsnCode || '—',
+        Number(out.quantity) || 0,
+        unitName,
+        rate,
+        tax,
+        total,
+        formatDateSafe(out.dateSold),
+        deliverySchedule,
+        finalDeliveryDate,
+        out.dateLotApplied ? formatDateSafe(out.dateLotApplied) : 'PENDING',
+      ];
+      styleExcelDataRow(row, idx, cols, {
+        centerCols: [1, 2, 4, 6, 8, 12, 14, 15],
+        rightCols: [7, 9, 10, 11],
+        boldCols: [3, 4, 11],
+      });
+      row.getCell(7).numFmt = '#,##0.000';
+      row.getCell(9).numFmt = '₹#,##0.00;(₹#,##0.00);"-"';
+      row.getCell(10).numFmt = '₹#,##0.00;(₹#,##0.00);"-"';
+      row.getCell(11).numFmt = '₹#,##0.00;(₹#,##0.00);"-"';
+
+      const statusCell = row.getCell(15);
+      if (out.dateLotApplied) {
+        statusCell.fill = xlFill(THEME.xl.emeraldSoft);
+        statusCell.font = { name: 'Calibri', size: 9.5, bold: true, color: { argb: THEME.xl.emerald } };
+      } else {
+        statusCell.fill = xlFill(THEME.xl.amberSoft);
+        statusCell.font = { name: 'Calibri', size: 9.5, bold: true, color: { argb: THEME.xl.amber } };
+      }
+    });
+
+    const lastR = firstR + outward.length - 1;
+    const tot = ws.getRow(lastR + 1);
+    tot.values = [
+      'TOTAL', `${outward.length} entries`, '', '', '', '',
+      { formula: `SUM(G${firstR}:G${lastR})` }, '', '',
+      { formula: `SUM(J${firstR}:J${lastR})` },
+      { formula: `SUM(K${firstR}:K${lastR})` },
+      '', '', '', '',
+    ];
+    styleExcelTotalRow(tot, cols, [7, 10, 11]);
+    tot.getCell(7).numFmt = '#,##0.000';
+    tot.getCell(10).numFmt = '₹#,##0.00';
+    tot.getCell(11).numFmt = '₹#,##0.00';
+
+    ws.autoFilter = { from: { row: 4, column: 1 }, to: { row: lastR, column: cols } };
+    ws.columns = [
+      { width: 6 }, { width: 13 }, { width: 26 }, { width: 16 }, { width: 22 }, { width: 11 },
+      { width: 12 }, { width: 9 }, { width: 13 }, { width: 14 }, { width: 16 },
+      { width: 13 }, { width: 32 }, { width: 14 }, { width: 14 },
+    ];
+    configureExcelPrint(ws, 'landscape', 4);
+  }
+
+  // ── Sheet 3: Inward Register ───────────────────────────────────────────────
+  if (inward.length > 0) {
+    const ws = wb.addWorksheet('Inward Register', { views: [{ state: 'frozen', ySplit: 4 }] });
+    const cols = 12;
+    addExcelBanner(
+      ws,
+      `INWARD RECEIPT REGISTER — ${filterLabel.toUpperCase()}`,
+      `${inward.length} Receipts • Total Value: ₹${Math.round(totalInValue).toLocaleString('en-IN')}`,
+      cols,
+      THEME.xl.emerald
+    );
+
+    const hdr = ws.getRow(4);
+    hdr.values = ['Sr', 'Date', 'Material', 'Lot No.', 'Qty', 'Unit', 'Rate (₹)', 'Total Value (₹)', 'Machine Type', 'Cover Type', 'RC Count', 'FC Count'];
+    styleExcelHeaderRow(hdr, THEME.xl.emerald, cols);
+
+    const firstR = 5;
+    inward.forEach((entry, idx) => {
+      const inw = entry.raw as InwardEntry;
+      const item = itemMap.get(inw.itemId);
+      const unitName = unitMap.get(inw.unitId) || '';
+      const row = ws.getRow(firstR + idx);
+      row.values = [
+        idx + 1,
+        formatDateSafe(inw.date),
+        item?.name || 'Unknown',
+        inw.lotNumber || '—',
+        Number(inw.quantity) || 0,
+        unitName,
+        Number(inw.rate) || 0,
+        Number(inw.totalValue) || 0,
+        inw.machineType || '—',
+        inw.coverType || '—',
+        Number(inw.rcCount) || 0,
+        Number(inw.fcCount) || 0,
+      ];
+      styleExcelDataRow(row, idx, cols, {
+        centerCols: [1, 2, 4, 6, 9, 10],
+        rightCols: [5, 7, 8, 11, 12],
+        boldCols: [3, 8],
+      });
+      row.getCell(5).numFmt = '#,##0.000';
+      row.getCell(7).numFmt = '₹#,##0.00;(₹#,##0.00);"-"';
+      row.getCell(8).numFmt = '₹#,##0.00;(₹#,##0.00);"-"';
+      row.getCell(11).numFmt = '#,##0;(#,##0);"-"';
+      row.getCell(12).numFmt = '#,##0;(#,##0);"-"';
+    });
+
+    const lastR = firstR + inward.length - 1;
+    const tot = ws.getRow(lastR + 1);
+    tot.values = [
+      'TOTAL', `${inward.length} entries`, '', '',
+      { formula: `SUM(E${firstR}:E${lastR})` }, '', '',
+      { formula: `SUM(H${firstR}:H${lastR})` }, '', '',
+      { formula: `SUM(K${firstR}:K${lastR})` },
+      { formula: `SUM(L${firstR}:L${lastR})` },
+    ];
+    styleExcelTotalRow(tot, cols, [5, 8, 11, 12]);
+    tot.getCell(5).numFmt = '#,##0.000';
+    tot.getCell(8).numFmt = '₹#,##0.00';
+
+    ws.autoFilter = { from: { row: 4, column: 1 }, to: { row: lastR, column: cols } };
+    ws.columns = [
+      { width: 6 }, { width: 13 }, { width: 28 }, { width: 16 }, { width: 12 }, { width: 9 },
+      { width: 13 }, { width: 16 }, { width: 16 }, { width: 16 }, { width: 11 }, { width: 11 },
+    ];
+    configureExcelPrint(ws, 'landscape', 4);
+  }
+
+  await downloadWorkbook(wb, `Entry_History_${filterLabel}_${todaySlug()}.xlsx`);
+}
+
+function exportToPDF(
   entries: CombinedEntry[],
   itemMap: Map<number | undefined, any>,
   unitMap: Map<number | undefined, string>,
@@ -128,122 +406,173 @@ function printAsPDF(
   const outward = entries.filter(e => e._type === 'OUTWARD');
   const inward = entries.filter(e => e._type === 'INWARD');
 
-  const renderOutwardRows = () => outward.map(entry => {
-    const out = entry.raw as OutwardEntry;
-    const item = itemMap.get(out.itemId);
-    const unitName = unitMap.get(out.unitId) || '';
+  const calcOutAmt = (out: OutwardEntry) => {
+    const base = (Number(out.rate) || 0) * (Number(out.quantity) || 0);
+    const gst = base * ((Number(out.gstRate) || 0) / 100);
+    const tcs = out.tcsApplied ? (base + gst) * 0.01 : 0;
+    return Number(out.totalAmount) || +(base + gst + tcs).toFixed(2);
+  };
 
-    let deliveriesHtml = '';
-    if (out.deliveries && out.deliveries.length > 0) {
-      deliveriesHtml = out.deliveries.map(d =>
-        `<span style="display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:6px;font-size:11px;font-weight:600;margin:2px;${
-          d.isFinal
-            ? 'background:#d1fae5;border:1px solid #6ee7b7;color:#065f46;'
-            : 'background:#f3f4f6;border:1px solid #d1d5db;color:#374151;'
-        }">${d.isFinal ? '🏁 ' : ''}${formatDateSafe(d.date)}: ${d.quantity} ${unitName}</span>`
-      ).join('');
-    } else {
-      deliveriesHtml = `<span style="display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:6px;font-size:11px;font-weight:600;margin:2px;background:#d1fae5;border:1px solid #6ee7b7;color:#065f46;">🏁 ${formatDateSafe(out.dateDelivered)}: ${out.quantity} ${unitName}</span>`;
-    }
+  const totalOutValue = outward.reduce((sum, e) => sum + calcOutAmt(e.raw as OutwardEntry), 0);
+  const pendingCount = outward.filter(e => !(e.raw as OutwardEntry).dateLotApplied).length;
 
-    const finalSlot = out.deliveries?.find(d => d.isFinal);
-    const finalDate = finalSlot ? formatDateSafe(finalSlot.date) : formatDateSafe(out.dateDelivered);
+  const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
+  const pw = doc.internal.pageSize.getWidth();
 
-    return `
-      <tr>
-        <td>${item?.name || '—'}</td>
-        <td><b>${out.lotNumber}</b></td>
-        <td>${out.firmName}</td>
-        <td>${out.quantity} ${unitName}</td>
-        <td>${formatDateSafe(out.dateSold)}</td>
-        <td>${deliveriesHtml}</td>
-        <td style="color:#065f46;font-weight:700;">${finalDate}</td>
-        <td>${out.dateLotApplied ? formatDateSafe(out.dateLotApplied) : '<span style="color:#d97706;">Pending</span>'}</td>
-      </tr>
-    `;
-  }).join('');
+  let y = drawPdfHeader(
+    doc,
+    `ENTRY HISTORY REGISTER — ${filterLabel.toUpperCase()}`,
+    `Inward & Outward Ledger Statement • ${entries.length} Total Entries (${outward.length} Outward, ${inward.length} Inward)`,
+    'LEDGER REPORT'
+  );
 
-  const renderInwardRows = () => inward.map(entry => {
-    const inw = entry.raw as InwardEntry;
-    const item = itemMap.get(inw.itemId);
-    const unitName = unitMap.get(inw.unitId) || '';
-    return `
-      <tr>
-        <td>${item?.name || '—'}</td>
-        <td>${inw.lotNumber || '—'}</td>
-        <td>${inw.quantity} ${unitName}</td>
-        <td>${formatDateSafe(inw.date)}</td>
-        <td>${inw.machineType || '—'}</td>
-        <td>${inw.coverType || '—'}</td>
-        <td>${inw.rcCount ? inw.rcCount + ' Nos' : '—'}</td>
-        <td>${inw.fcCount ? inw.fcCount + ' Nos' : '—'}</td>
-      </tr>
-    `;
-  }).join('');
+  y = drawPdfKpiCards(doc, y, [
+    { label: 'Total Entries', value: String(entries.length), sub: `Period: ${filterLabel}`, accent: THEME.pdf.navy },
+    { label: 'Outward Dispatches', value: String(outward.length), sub: `${pendingCount} Pending Lot Applied`, accent: THEME.pdf.indigo },
+    { label: 'Inward Receipts', value: String(inward.length), sub: 'Material Added to Stock', accent: THEME.pdf.emerald },
+    { label: 'Outward Value', value: fmtINR(totalOutValue), sub: 'Inclusive of GST/TCS where set', accent: THEME.pdf.amber },
+  ]);
 
-  const html = `<!DOCTYPE html>
-<html>
-<head>
-<meta charset="utf-8" />
-<title>Entry History — ${filterLabel}</title>
-<style>
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  body { font-family: 'Segoe UI', Arial, sans-serif; color: #111; padding: 24px; font-size: 12px; }
-  h1 { font-size: 22px; font-weight: 800; color: #1e1b4b; margin-bottom: 4px; }
-  .subtitle { font-size: 13px; color: #6b7280; margin-bottom: 20px; }
-  .section-title { font-size: 14px; font-weight: 700; margin: 20px 0 8px; padding: 6px 12px; border-radius: 8px; display: flex; align-items: center; gap: 8px; }
-  .outward-title { background: #ede9fe; color: #4c1d95; }
-  .inward-title { background: #d1fae5; color: #065f46; }
-  table { width: 100%; border-collapse: collapse; margin-bottom: 16px; }
-  th { background: #1e1b4b; color: white; padding: 8px 10px; text-align: left; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; }
-  td { padding: 8px 10px; border-bottom: 1px solid #e5e7eb; vertical-align: top; }
-  tr:nth-child(even) td { background: #f9fafb; }
-  tr:hover td { background: #f0f7ff; }
-  .badge { display:inline-block;padding:2px 8px;border-radius:6px;font-size:10px;font-weight:700; }
-  .footer { margin-top: 24px; font-size: 11px; color: #9ca3af; text-align: center; border-top: 1px solid #e5e7eb; padding-top: 12px; }
-  @media print { body { padding: 12px; } }
-</style>
-</head>
-<body>
-  <h1>📊 Entry History Report</h1>
-  <p class="subtitle">Period: ${filterLabel} &nbsp;|&nbsp; Generated: ${format(new Date(), 'dd MMM yyyy, HH:mm')} &nbsp;|&nbsp; Total: ${entries.length} entries (${outward.length} Outward + ${inward.length} Inward)</p>
+  // ── Outward Table ──────────────────────────────────────────────────────────
+  if (outward.length > 0) {
+    doc.setFillColor(...THEME.pdf.indigo);
+    doc.roundedRect(12, y, pw - 24, 7.5, 1.5, 1.5, 'F');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(8.5);
+    doc.setTextColor(...THEME.pdf.white);
+    doc.text(`OUTWARD DISPATCHES (${outward.length})`, 16, y + 5.1);
+    y += 10;
 
-  ${outward.length > 0 ? `
-  <div class="section-title outward-title">▲ Outward Entries (${outward.length})</div>
-  <table>
-    <thead>
-      <tr>
-        <th>Material</th><th>Lot No.</th><th>Firm</th><th>Total Qty</th>
-        <th>Date Sold</th><th>Delivery Schedule</th><th>Final Delivery</th><th>Lot Applied</th>
-      </tr>
-    </thead>
-    <tbody>${renderOutwardRows()}</tbody>
-  </table>
-  ` : ''}
+    const outBody = outward.map((entry, idx) => {
+      const out = entry.raw as OutwardEntry;
+      const item = itemMap.get(out.itemId);
+      const unitName = unitMap.get(out.unitId) || '';
+      const rate = Number(out.rate) || 0;
+      const val = calcOutAmt(out);
 
-  ${inward.length > 0 ? `
-  <div class="section-title inward-title">▼ Inward Entries (${inward.length})</div>
-  <table>
-    <thead>
-      <tr>
-        <th>Material</th><th>Lot No.</th><th>Quantity</th><th>Date</th>
-        <th>Machine</th><th>Cover</th><th>RC Count</th><th>FC Count</th>
-      </tr>
-    </thead>
-    <tbody>${renderInwardRows()}</tbody>
-  </table>
-  ` : ''}
+      let schedule = '';
+      let finalDate = formatDateSafe(out.dateDelivered);
+      if (out.deliveries && out.deliveries.length > 0) {
+        schedule = out.deliveries
+          .map(d => `${formatDateSafe(d.date)}: ${d.quantity} ${unitName}${d.isFinal ? ' [F]' : ''}`)
+          .join('\n');
+        const fin = out.deliveries.find(d => d.isFinal);
+        if (fin) finalDate = formatDateSafe(fin.date);
+      } else {
+        schedule = `${formatDateSafe(out.dateDelivered)}: ${out.quantity} ${unitName}`;
+      }
 
-  <div class="footer">Scrap Ledger — Printed on ${format(new Date(), 'dd MMM yyyy')}</div>
-  <script>window.onload = () => { window.print(); }</script>
-</body>
-</html>`;
+      return [
+        String(idx + 1),
+        item?.name || '—',
+        out.lotNumber || '—',
+        out.firmName || '—',
+        `${out.quantity} ${unitName}`,
+        rate > 0 ? fmtINR(rate) : '—',
+        val > 0 ? fmtINR(val) : '—',
+        formatDateSafe(out.dateSold),
+        schedule,
+        finalDate,
+        out.dateLotApplied ? formatDateSafe(out.dateLotApplied) : 'PENDING',
+      ];
+    });
 
-  const win = window.open('', '_blank');
-  if (win) {
-    win.document.write(html);
-    win.document.close();
+    autoTable(doc, {
+      startY: y,
+      margin: { left: 12, right: 12, bottom: 14 },
+      head: [['#', 'Material', 'Lot No.', 'Firm Name', 'Qty', 'Rate', 'Total Value', 'Date Sold', 'Delivery Schedule', 'Final Del.', 'Lot Applied']],
+      body: outBody,
+      styles: { fontSize: 7.2, cellPadding: 2, lineColor: THEME.pdf.slate200, lineWidth: 0.15, valign: 'middle' },
+      headStyles: { fillColor: THEME.pdf.navy, textColor: THEME.pdf.white, fontStyle: 'bold', halign: 'center' },
+      alternateRowStyles: { fillColor: THEME.pdf.zebra },
+      columnStyles: {
+        0: { halign: 'center', cellWidth: 8 },
+        1: { fontStyle: 'bold', cellWidth: 34 },
+        2: { halign: 'center', fontStyle: 'bold', cellWidth: 22 },
+        3: { cellWidth: 32 },
+        4: { halign: 'right', cellWidth: 20 },
+        5: { halign: 'right', cellWidth: 20 },
+        6: { halign: 'right', fontStyle: 'bold', cellWidth: 24 },
+        7: { halign: 'center', cellWidth: 20 },
+        8: { cellWidth: 48 },
+        9: { halign: 'center', cellWidth: 20 },
+        10: { halign: 'center', fontStyle: 'bold', cellWidth: 22 },
+      },
+      didParseCell: (hookData) => {
+        if (hookData.section === 'body' && hookData.column.index === 10) {
+          const text = String(hookData.cell.raw || '');
+          if (text === 'PENDING') {
+            hookData.cell.styles.fillColor = THEME.pdf.amberBg;
+            hookData.cell.styles.textColor = THEME.pdf.amber;
+          } else {
+            hookData.cell.styles.fillColor = THEME.pdf.emeraldBg;
+            hookData.cell.styles.textColor = THEME.pdf.emerald;
+          }
+        }
+      },
+    });
+    y = ((doc as any).lastAutoTable?.finalY || y) + 7;
   }
+
+  // ── Inward Table ───────────────────────────────────────────────────────────
+  if (inward.length > 0) {
+    if (y > doc.internal.pageSize.getHeight() - 42) {
+      doc.addPage();
+      y = 14;
+    }
+    doc.setFillColor(...THEME.pdf.emerald);
+    doc.roundedRect(12, y, pw - 24, 7.5, 1.5, 1.5, 'F');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(8.5);
+    doc.setTextColor(...THEME.pdf.white);
+    doc.text(`INWARD RECEIPTS (${inward.length})`, 16, y + 5.1);
+    y += 10;
+
+    const inBody = inward.map((entry, idx) => {
+      const inw = entry.raw as InwardEntry;
+      const item = itemMap.get(inw.itemId);
+      const unitName = unitMap.get(inw.unitId) || '';
+      return [
+        String(idx + 1),
+        item?.name || '—',
+        inw.lotNumber || '—',
+        `${inw.quantity} ${unitName}`,
+        inw.rate ? fmtINR(inw.rate) : '—',
+        inw.totalValue ? fmtINR(inw.totalValue) : '—',
+        formatDateSafe(inw.date),
+        inw.machineType || '—',
+        inw.coverType || '—',
+        inw.rcCount ? `${inw.rcCount} Nos` : '—',
+        inw.fcCount ? `${inw.fcCount} Nos` : '—',
+      ];
+    });
+
+    autoTable(doc, {
+      startY: y,
+      margin: { left: 12, right: 12, bottom: 14 },
+      head: [['#', 'Material', 'Lot No.', 'Quantity', 'Rate', 'Total Value', 'Date', 'Machine', 'Cover', 'RC Count', 'FC Count']],
+      body: inBody,
+      styles: { fontSize: 7.4, cellPadding: 2, lineColor: THEME.pdf.slate200, lineWidth: 0.15, valign: 'middle' },
+      headStyles: { fillColor: THEME.pdf.navy, textColor: THEME.pdf.white, fontStyle: 'bold', halign: 'center' },
+      alternateRowStyles: { fillColor: THEME.pdf.zebra },
+      columnStyles: {
+        0: { halign: 'center', cellWidth: 10 },
+        1: { fontStyle: 'bold', cellWidth: 46 },
+        2: { halign: 'center', cellWidth: 26 },
+        3: { halign: 'right', fontStyle: 'bold', cellWidth: 26 },
+        4: { halign: 'right', cellWidth: 24 },
+        5: { halign: 'right', fontStyle: 'bold', cellWidth: 28 },
+        6: { halign: 'center', cellWidth: 24 },
+        7: { halign: 'center', cellWidth: 24 },
+        8: { halign: 'center', cellWidth: 24 },
+        9: { halign: 'center', cellWidth: 20 },
+        10: { halign: 'center', cellWidth: 20 },
+      },
+    });
+  }
+
+  stampPdfFooters(doc, `Entry History (${filterLabel}) • Bhavnagar Workshop (Indian Railways)`);
+  doc.save(`Entry_History_${filterLabel}_${todaySlug()}.pdf`);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -255,10 +584,20 @@ export function EntryHistory() {
   const outwardEntries = useLiveQuery(() => db.outwardEntries.toArray());
 
   const { isAdmin } = useAuth();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const pendingOnly = searchParams.get('filter') === 'pending';
 
-  const [activeTab, setActiveTab] = useState<TabType>('all');
-  const [filterType, setFilterType] = useState<FilterType>('daily');
-  const [searchTerm, setSearchTerm] = useState('');
+  const [activeTab, setActiveTab] = useState<TabType>(() => pendingOnly ? 'outward' : 'all');
+  const [filterType, setFilterType] = useState<FilterType>(() => pendingOnly ? 'yearly' : 'daily');
+  const [searchTerm, setSearchTerm] = useState(() => searchParams.get('q') || '');
+
+  useEffect(() => {
+    if (pendingOnly) {
+      setActiveTab('outward');
+    }
+    const qParam = searchParams.get('q');
+    if (qParam) setSearchTerm(qParam);
+  }, [pendingOnly, searchParams]);
 
   const today = new Date();
   const [selectedDate, setSelectedDate] = useState<string>(format(today, 'yyyy-MM-dd'));
@@ -268,6 +607,7 @@ export function EntryHistory() {
   const [editingEntry, setEditingEntry] = useState<InwardEntry | null>(null);
   const [editingOutwardEntry, setEditingOutwardEntry] = useState<OutwardEntry | null>(null);
   const [editingItem, setEditingItem] = useState<any>(null);
+  const [qrModalData, setQrModalData] = useState<LotQRData | null>(null);
 
   const [showExportMenu, setShowExportMenu] = useState(false);
   const exportRef = useRef<HTMLDivElement>(null);
@@ -298,22 +638,28 @@ export function EntryHistory() {
     if (activeTab === 'inward') merged = merged.filter(e => e._type === 'INWARD');
     if (activeTab === 'outward') merged = merged.filter(e => e._type === 'OUTWARD');
 
-    merged = merged.filter(entry => {
-      const entryDate = parseISO(entry.date);
-      if (filterType === 'daily') {
-        const d = parseISO(selectedDate);
-        return isWithinInterval(entryDate, { start: startOfDay(d), end: endOfDay(d) });
-      }
-      if (filterType === 'monthly') {
-        const d = parseISO(selectedMonth + '-01');
-        return isWithinInterval(entryDate, { start: startOfMonth(d), end: endOfMonth(d) });
-      }
-      if (filterType === 'yearly') {
-        const d = parseISO(selectedYear + '-01-01');
-        return isWithinInterval(entryDate, { start: startOfYear(d), end: endOfYear(d) });
-      }
-      return true;
-    });
+    if (pendingOnly) {
+      merged = merged.filter(e => e._type === 'OUTWARD' && !(e.raw as OutwardEntry).dateLotApplied);
+    } else {
+      merged = merged.filter(entry => {
+        if (!entry.date) return false;
+        const entryDate = parseISO(entry.date);
+        if (Number.isNaN(entryDate.getTime())) return false;
+        if (filterType === 'daily') {
+          const d = parseISO(selectedDate);
+          return isWithinInterval(entryDate, { start: startOfDay(d), end: endOfDay(d) });
+        }
+        if (filterType === 'monthly') {
+          const d = parseISO(selectedMonth + '-01');
+          return isWithinInterval(entryDate, { start: startOfMonth(d), end: endOfMonth(d) });
+        }
+        if (filterType === 'yearly') {
+          const d = parseISO(selectedYear + '-01-01');
+          return isWithinInterval(entryDate, { start: startOfYear(d), end: endOfYear(d) });
+        }
+        return true;
+      });
+    }
 
     if (searchTerm.trim()) {
       const q = searchTerm.toLowerCase();
@@ -327,7 +673,7 @@ export function EntryHistory() {
     }
 
     return merged.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
-  }, [inwardEntries, outwardEntries, activeTab, filterType, selectedDate, selectedMonth, selectedYear, searchTerm, itemMap]);
+  }, [inwardEntries, outwardEntries, activeTab, filterType, selectedDate, selectedMonth, selectedYear, searchTerm, itemMap, pendingOnly]);
 
   // Summary stats
   const stats = useMemo(() => {
@@ -363,13 +709,18 @@ export function EntryHistory() {
     }
   };
 
+  const handleExportExcel = async () => {
+    setShowExportMenu(false);
+    await exportToExcel(combinedEntries, itemMap, unitMap, filterLabel);
+  };
+
   const handleExportCSV = () => {
     exportToCSV(combinedEntries, itemMap, unitMap, filterLabel);
     setShowExportMenu(false);
   };
 
   const handleExportPDF = () => {
-    printAsPDF(combinedEntries, itemMap, unitMap, filterLabel);
+    exportToPDF(combinedEntries, itemMap, unitMap, filterLabel);
     setShowExportMenu(false);
   };
 
@@ -415,27 +766,39 @@ export function EntryHistory() {
                 <p className="text-[10px] text-outline-variant">{combinedEntries.length} entries</p>
               </div>
               <button
-                onClick={handleExportPDF}
-                className="w-full flex items-center gap-3 px-4 py-3 hover:bg-red-50 transition-colors text-left group"
-              >
-                <div className="w-8 h-8 rounded-lg bg-red-100 flex items-center justify-center group-hover:bg-red-200 transition-colors">
-                  <span className="material-symbols-outlined text-red-600 text-[18px]" style={{ fontVariationSettings: "'FILL' 1" }}>picture_as_pdf</span>
-                </div>
-                <div>
-                  <p className="text-sm font-semibold text-on-surface">Export PDF</p>
-                  <p className="text-[10px] text-outline">Print-ready format</p>
-                </div>
-              </button>
-              <button
-                onClick={handleExportCSV}
-                className="w-full flex items-center gap-3 px-4 py-3 hover:bg-emerald-50 transition-colors text-left group border-t border-outline-variant/10"
+                onClick={handleExportExcel}
+                className="w-full flex items-center gap-3 px-4 py-3 hover:bg-emerald-50 transition-colors text-left group"
               >
                 <div className="w-8 h-8 rounded-lg bg-emerald-100 flex items-center justify-center group-hover:bg-emerald-200 transition-colors">
                   <span className="material-symbols-outlined text-emerald-600 text-[18px]" style={{ fontVariationSettings: "'FILL' 1" }}>table_view</span>
                 </div>
                 <div>
-                  <p className="text-sm font-semibold text-on-surface">Export Excel (CSV)</p>
-                  <p className="text-[10px] text-outline">Opens in Excel/Sheets</p>
+                  <p className="text-sm font-semibold text-on-surface">Export Excel (.xlsx)</p>
+                  <p className="text-[10px] text-outline">Styled multi-sheet workbook</p>
+                </div>
+              </button>
+              <button
+                onClick={handleExportPDF}
+                className="w-full flex items-center gap-3 px-4 py-3 hover:bg-red-50 transition-colors text-left group border-t border-outline-variant/10"
+              >
+                <div className="w-8 h-8 rounded-lg bg-red-100 flex items-center justify-center group-hover:bg-red-200 transition-colors">
+                  <span className="material-symbols-outlined text-red-600 text-[18px]" style={{ fontVariationSettings: "'FILL' 1" }}>picture_as_pdf</span>
+                </div>
+                <div>
+                  <p className="text-sm font-semibold text-on-surface">Export PDF (.pdf)</p>
+                  <p className="text-[10px] text-outline">Executive landscape report</p>
+                </div>
+              </button>
+              <button
+                onClick={handleExportCSV}
+                className="w-full flex items-center gap-3 px-4 py-3 hover:bg-slate-50 transition-colors text-left group border-t border-outline-variant/10"
+              >
+                <div className="w-8 h-8 rounded-lg bg-slate-100 flex items-center justify-center group-hover:bg-slate-200 transition-colors">
+                  <span className="material-symbols-outlined text-slate-600 text-[18px]" style={{ fontVariationSettings: "'FILL' 1" }}>description</span>
+                </div>
+                <div>
+                  <p className="text-sm font-semibold text-on-surface">Export Raw CSV</p>
+                  <p className="text-[10px] text-outline">Plain comma-separated data</p>
                 </div>
               </button>
             </div>
@@ -583,10 +946,21 @@ export function EntryHistory() {
             </div>
           )}
 
-          {/* Result count */}
-          <span className="ml-auto text-xs text-outline font-medium bg-gray-100 px-3 py-1.5 rounded-full">
-            {combinedEntries.length} entries mili
-          </span>
+          {/* Result count + Pending filter banner */}
+          <div className="ml-auto flex items-center gap-2">
+            {pendingOnly && (
+              <button
+                onClick={() => setSearchParams({})}
+                className="flex items-center gap-1 text-xs font-bold bg-amber-100 text-amber-800 border border-amber-300 px-3 py-1.5 rounded-full hover:bg-amber-200 transition-colors"
+              >
+                ⏳ Pending Lot Applied Only
+                <span className="material-symbols-outlined text-[14px]">close</span>
+              </button>
+            )}
+            <span className="text-xs text-outline font-medium bg-gray-100 px-3 py-1.5 rounded-full">
+              {combinedEntries.length} entries mili
+            </span>
+          </div>
         </div>
       </div>
 
@@ -769,32 +1143,55 @@ export function EntryHistory() {
                   </div>
 
                   {/* Actions */}
-                  {isAdmin && (
-                    <div className="flex gap-2 opacity-0 group-hover:opacity-100 transition-opacity flex-shrink-0">
-                      <button
-                        onClick={() => {
-                          const itemObj = itemMap.get((raw as any).itemId);
-                          setEditingItem(itemObj || null);
-                          if (isOut) setEditingOutwardEntry(raw as OutwardEntry);
-                          else setEditingEntry(raw as InwardEntry);
-                        }}
-                        className="p-2 text-outline hover:text-primary bg-white rounded-lg shadow-sm border border-outline-variant/30 transition-colors"
-                        title="Edit"
-                      >
-                        <span className="material-symbols-outlined text-[16px]">edit</span>
-                      </button>
-                      <button
-                        onClick={() => {
-                          if (isOut) handleDeleteOutward(entry.id!);
-                          else handleDeleteInward(entry.id!);
-                        }}
-                        className="p-2 text-outline hover:text-error bg-white rounded-lg shadow-sm border border-outline-variant/30 transition-colors"
-                        title="Delete"
-                      >
-                        <span className="material-symbols-outlined text-[16px]">delete</span>
-                      </button>
-                    </div>
-                  )}
+                  <div className="flex gap-2 opacity-80 group-hover:opacity-100 transition-opacity flex-shrink-0">
+                    <button
+                      onClick={() => {
+                        setQrModalData({
+                          type: entry._type,
+                          lotNumber: (raw as any).lotNumber || `${entry._type}-${entry.id}`,
+                          itemName: item?.name || 'Unknown Item',
+                          quantity: raw.quantity,
+                          unit: unitName,
+                          date: entry.date,
+                          firmName: outwardRaw?.firmName,
+                          hsnCode: outwardRaw?.hsnCode,
+                          rate: outwardRaw?.rate ?? inwardRaw?.rate,
+                          totalAmount: outwardRaw?.totalAmount ?? inwardRaw?.totalValue,
+                          deliveries: outwardRaw?.deliveries,
+                        });
+                      }}
+                      className="p-2 text-outline hover:text-indigo-600 bg-white rounded-lg shadow-sm border border-outline-variant/30 transition-colors"
+                      title={isOut ? 'Print Gate Pass / QR' : 'Print Lot QR Sticker'}
+                    >
+                      <span className="material-symbols-outlined text-[16px]">qr_code_2</span>
+                    </button>
+                    {isAdmin && (
+                      <>
+                        <button
+                          onClick={() => {
+                            const itemObj = itemMap.get((raw as any).itemId);
+                            setEditingItem(itemObj || null);
+                            if (isOut) setEditingOutwardEntry(raw as OutwardEntry);
+                            else setEditingEntry(raw as InwardEntry);
+                          }}
+                          className="p-2 text-outline hover:text-primary bg-white rounded-lg shadow-sm border border-outline-variant/30 transition-colors"
+                          title="Edit"
+                        >
+                          <span className="material-symbols-outlined text-[16px]">edit</span>
+                        </button>
+                        <button
+                          onClick={() => {
+                            if (isOut) handleDeleteOutward(entry.id!);
+                            else handleDeleteInward(entry.id!);
+                          }}
+                          className="p-2 text-outline hover:text-error bg-white rounded-lg shadow-sm border border-outline-variant/30 transition-colors"
+                          title="Delete"
+                        >
+                          <span className="material-symbols-outlined text-[16px]">delete</span>
+                        </button>
+                      </>
+                    )}
+                  </div>
                 </div>
               </div>
             );
@@ -818,6 +1215,9 @@ export function EntryHistory() {
           onClose={() => { setEditingOutwardEntry(null); setEditingItem(null); }}
         />,
         document.body
+      )}
+      {qrModalData && (
+        <LotQRModal data={qrModalData} onClose={() => setQrModalData(null)} />
       )}
 
       {/* Close export menu on outside click */}

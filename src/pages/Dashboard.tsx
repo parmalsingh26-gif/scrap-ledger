@@ -1,6 +1,24 @@
 import { useState, useEffect, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import ExcelJS from 'exceljs';
+import jsPDF from 'jspdf';
+import autoTable from 'jspdf-autotable';
+import {
+  THEME,
+  todaySlug,
+  fmtINR,
+  xlFill,
+  addExcelBanner,
+  addExcelKpiStrip,
+  styleExcelHeaderRow,
+  styleExcelDataRow,
+  styleExcelTotalRow,
+  configureExcelPrint,
+  downloadWorkbook,
+  drawPdfHeader,
+  drawPdfKpiCards,
+  stampPdfFooters,
+} from '../utils/exportTheme';
 
 import { db, useLiveQuery, type Item, type InwardEntry, type OutwardEntry } from '../db/db';
 import { cn } from '../lib/utils';
@@ -181,255 +199,347 @@ export function Dashboard() {
 
   const exportToExcel = async () => {
     const workbook = new ExcelJS.Workbook();
-    workbook.creator = 'Scrap Ledger App';
-    workbook.created = new Date();
 
-    // Custom Colors
-    const primaryColor = 'FF1E3A8A'; // Dark Blue
-    const secondaryColor = 'FFF1F5F9'; // Light Gray
-    const accentColor = 'FF2563EB'; // Bright Blue
-    const inwardColor = 'FF16A34A'; // Green
-    const outwardColor = 'FFDC2626'; // Red
-    const textColor = 'FF1E293B'; // Slate 800
+    const calcOutAmt = (e: OutwardEntry) => {
+      const base = (Number(e.rate) || 0) * (Number(e.quantity) || 0);
+      const gst = base * ((Number(e.gstRate) || 0) / 100);
+      const tcs = e.tcsApplied ? (base + gst) * 0.01 : 0;
+      return Number(e.totalAmount) || (base + gst + tcs);
+    };
 
-    // 1. Create Index Sheet
-    const indexSheet = workbook.addWorksheet('Index');
-    
-    // Title for Index
-    indexSheet.mergeCells('A1:E1');
-    const titleCell = indexSheet.getCell('A1');
-    titleCell.value = 'INVENTORY MASTER INDEX';
-    titleCell.font = { name: 'Arial', size: 20, bold: true, color: { argb: 'FFFFFFFF' } };
-    titleCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: primaryColor } };
-    titleCell.alignment = { horizontal: 'center', vertical: 'middle' };
-    indexSheet.getRow(1).height = 40;
+    const sortedItems = [...items].sort((a, b) => a.name.localeCompare(b.name));
+    const totalOutVal = outwardEntries.reduce((s, e) => s + calcOutAmt(e), 0);
 
-    indexSheet.addRow([]); // Empty row
-    
-    // Headers for Index
-    const headers = ['S.No.', 'Material Name', 'Category', 'Total Inward', 'Total Outward', 'Approx Balance', 'Action'];
-    const headerRow = indexSheet.addRow(headers);
-    headerRow.eachCell((cell) => {
-      cell.font = { name: 'Arial', size: 12, bold: true, color: { argb: 'FFFFFFFF' } };
-      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: accentColor } };
-      cell.alignment = { horizontal: 'center', vertical: 'middle' };
-      cell.border = {
-        top: { style: 'thin', color: { argb: 'FFD1D5DB' } },
-        bottom: { style: 'thin', color: { argb: 'FFD1D5DB' } },
-        left: { style: 'thin', color: { argb: 'FFD1D5DB' } },
-        right: { style: 'thin', color: { argb: 'FFD1D5DB' } }
-      };
+    // 1. Executive Index Sheet
+    const indexSheet = workbook.addWorksheet('Index', {
+      views: [{ state: 'frozen', ySplit: 7 }],
     });
-    headerRow.height = 25;
+    const idxCols = 7;
+    let r = addExcelBanner(
+      indexSheet,
+      'INVENTORY MASTER INDEX — SCRAP LEDGER',
+      `${items.length} Materials • ${categories.length} Categories • Click any Material to jump to its detailed ledger`,
+      idxCols
+    );
+
+    r = addExcelKpiStrip(indexSheet, r + 1, [
+      { label: 'Total Materials', value: items.length, colorArgb: THEME.xl.navy, bgArgb: THEME.xl.zebra },
+      { label: 'Categories', value: categories.length, colorArgb: THEME.xl.indigo, bgArgb: THEME.xl.totalBg },
+      { label: 'Inward Entries', value: inwardEntries.length, colorArgb: THEME.xl.emerald, bgArgb: THEME.xl.emeraldSoft },
+      { label: 'Outward Entries', value: outwardEntries.length, colorArgb: THEME.xl.rose, bgArgb: THEME.xl.roseSoft },
+      { label: 'Outward Value (₹)', value: `₹${Math.round(totalOutVal).toLocaleString('en-IN')}`, colorArgb: THEME.xl.amber, bgArgb: THEME.xl.goldSoft },
+    ]);
+
+    const idxHdrRowIdx = r;
+    const headerRow = indexSheet.getRow(idxHdrRowIdx);
+    headerRow.values = ['S.No.', 'Material Name', 'Category', 'Total Inward', 'Total Outward', 'Net / Approx Balance', 'Ledger Link'];
+    styleExcelHeaderRow(headerRow, THEME.xl.navy, idxCols);
 
     indexSheet.columns = [
-      { width: 10 },
-      { width: 35 },
-      { width: 30 },
-      { width: 25 },
-      { width: 25 },
-      { width: 20 },
-      { width: 20 }
+      { width: 8 },
+      { width: 34 },
+      { width: 24 },
+      { width: 24 },
+      { width: 24 },
+      { width: 24 },
+      { width: 16 },
     ];
 
-    // Build data sheets and populate index
+    // 2. Category Summary Sheet
+    const catSheet = workbook.addWorksheet('Category Summary', {
+      views: [{ state: 'frozen', ySplit: 4 }],
+    });
+    const catCols = 6;
+    addExcelBanner(
+      catSheet,
+      'CATEGORY-WISE INVENTORY SUMMARY',
+      `${categories.length} Material Categories • Unit-wise Totals & Realized Value`,
+      catCols,
+      THEME.xl.indigo
+    );
+    const cHdr = catSheet.getRow(4);
+    cHdr.values = ['S.No.', 'Category', 'Materials', 'Total Inward', 'Total Outward', 'Outward Value (₹)'];
+    styleExcelHeaderRow(cHdr, THEME.xl.indigo, catCols);
+
+    const catStartR = 5;
+    categories.forEach((cat, ci) => {
+      const cItems = items.filter(i => i.categoryId === cat.id);
+      const cItemIds = new Set(cItems.map(i => i.id));
+      const cIn = inwardEntries.filter(e => cItemIds.has(e.itemId));
+      const cOut = outwardEntries.filter(e => cItemIds.has(e.itemId));
+      const cInStr = Array.from(new Set(cIn.map(e => e.unitId)))
+        .map(uid => `${cIn.filter(e => e.unitId === uid).reduce((s, e) => s + e.quantity, 0).toFixed(2)} ${unitMap.get(uid)}`)
+        .join(' | ') || '—';
+      const cOutStr = Array.from(new Set(cOut.map(e => e.unitId)))
+        .map(uid => `${cOut.filter(e => e.unitId === uid).reduce((s, e) => s + e.quantity, 0).toFixed(2)} ${unitMap.get(uid)}`)
+        .join(' | ') || '—';
+      const cVal = cOut.reduce((s, e) => s + calcOutAmt(e), 0);
+
+      const cRow = catSheet.getRow(catStartR + ci);
+      cRow.values = [ci + 1, cat.name, cItems.length, cInStr, cOutStr, cVal];
+      styleExcelDataRow(cRow, ci, catCols, { centerCols: [1, 3], rightCols: [6], boldCols: [2, 6] });
+      cRow.getCell(6).numFmt = '₹#,##0;(₹#,##0);"-"';
+    });
+    if (categories.length > 0) {
+      const catLastR = catStartR + categories.length - 1;
+      const cTot = catSheet.getRow(catLastR + 1);
+      cTot.values = ['TOTAL', `${categories.length} Categories`, { formula: `SUM(C${catStartR}:C${catLastR})` }, '', '', { formula: `SUM(F${catStartR}:F${catLastR})` }];
+      styleExcelTotalRow(cTot, catCols, [6]);
+      cTot.getCell(6).numFmt = '₹#,##0';
+    }
+    catSheet.autoFilter = { from: { row: 4, column: 1 }, to: { row: 4 + categories.length, column: catCols } };
+    catSheet.columns = [{ width: 8 }, { width: 28 }, { width: 12 }, { width: 28 }, { width: 28 }, { width: 18 }];
+    configureExcelPrint(catSheet, 'landscape', 4);
+
+    // 3. Build Individual Material Sheets & Populate Index
     let sno = 1;
-    const sortedItems = [...items].sort((a,b) => a.name.localeCompare(b.name));
-    
+    const idxFirstDataRow = idxHdrRowIdx + 1;
+
     for (const item of sortedItems) {
       const cat = catMap.get(item.categoryId);
       const categoryName = cat ? cat.name : 'Unknown';
-      
+
       const itemInwards = inwardEntries.filter(e => e.itemId === item.id);
       const itemOutwards = outwardEntries.filter(e => e.itemId === item.id);
-      
-      const inStr = Array.from(new Set(itemInwards.map(e => e.unitId))).map(uid => `${itemInwards.filter(e => e.unitId === uid).reduce((sum, e) => sum + e.quantity, 0)} ${unitMap.get(uid)}`).join(' | ');
-      const outStr = Array.from(new Set(itemOutwards.map(e => e.unitId))).map(uid => `${itemOutwards.filter(e => e.unitId === uid).reduce((sum, e) => sum + e.quantity, 0)} ${unitMap.get(uid)}`).join(' | ');
-      
-      const balance = balances.find(b => b.itemId === item.id);
-      const balanceStr = balance ? `${balance.approxBalance} ${unitMap.get(balance.unitId)}` : '-';
 
-      // Auto-calculated balance: inward - outward (only where units match)
+      const inStr = Array.from(new Set(itemInwards.map(e => e.unitId)))
+        .map(uid => `${itemInwards.filter(e => e.unitId === uid).reduce((sum, e) => sum + e.quantity, 0)} ${unitMap.get(uid)}`)
+        .join(' | ');
+      const outStr = Array.from(new Set(itemOutwards.map(e => e.unitId)))
+        .map(uid => `${itemOutwards.filter(e => e.unitId === uid).reduce((sum, e) => sum + e.quantity, 0)} ${unitMap.get(uid)}`)
+        .join(' | ');
+
+      const balance = balances.find(b => b.itemId === item.id);
+      const balanceStr = balance ? `${balance.approxBalance} ${unitMap.get(balance.unitId)}` : '—';
+
       const autoBalances = calcAutoBalance(itemInwards, itemOutwards);
       const autoBalStr = autoBalances.length > 0
         ? autoBalances.map(b => `${b.balance} ${b.unit}`).join(' | ')
         : '';
+      const hasNeg = autoBalances.some(b => b.balance < 0);
 
-      // Clean sheet name (Excel limits to 31 chars, no special chars)
-      // Remove all chars invalid in Excel sheet names: \ / ? * [ ] : and trim
-      let safeSheetName = item.name.replace(/[\\/?*\[\]:]/g, '').trim().substring(0, 31).trim();
-      // Ensure no duplicate sheet names
+      let safeSheetName = item.name.replace(/[\\/?*\[\]:]/g, '').trim().substring(0, 31).trim() || `Item_${sno}`;
       const existingNames = workbook.worksheets.map(ws => ws.name);
       if (existingNames.includes(safeSheetName)) {
-        safeSheetName = safeSheetName.substring(0, 28) + `_${sno}`;
+        safeSheetName = safeSheetName.substring(0, 27) + `_${sno}`;
       }
-      
-      // Add Row to Index
-      // In index: show auto-balance if available, else manual balance, else '-'
+
+      const rowIdx = idxFirstDataRow + (sno - 1);
       const indexBalStr = autoBalStr || balanceStr;
-      const row = indexSheet.addRow([sno++, item.name, categoryName, inStr || '-', outStr || '-', indexBalStr, 'View Sheet ➡️']);
-      
-      row.eachCell((cell, colNumber) => {
-        cell.font = { name: 'Arial', size: 11, color: { argb: textColor } };
-        cell.alignment = { vertical: 'middle', horizontal: colNumber > 3 ? 'center' : 'left' };
-        cell.border = {
-          bottom: { style: 'thin', color: { argb: 'FFE5E7EB' } }
-        };
-        // Add hyperlink to Item Name column and Action column
-        if (colNumber === 2 || colNumber === 7) {
-          cell.value = {
-            text: colNumber === 2 ? item.name : 'View Sheet ➡️',
-            hyperlink: `#'${safeSheetName}'!A1`,
-            tooltip: `Go to ${item.name} sheet`
-          };
-          cell.font = { name: 'Arial', size: 11, color: { argb: accentColor }, underline: true, bold: true };
-        }
-      });
-      if (sno % 2 === 1) {
-        row.eachCell(cell => {
-          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF8FAFC' } };
-        });
-      }
+      const row = indexSheet.getRow(rowIdx);
+      row.values = [sno, item.name, categoryName, inStr || '—', outStr || '—', indexBalStr, 'Open Ledger →'];
+      styleExcelDataRow(row, sno - 1, idxCols, { centerCols: [1, 4, 5, 6, 7], boldCols: [2, 6] });
 
-      // --- CREATE INDIVIDUAL ITEM SHEET ---
+      // Hyperlinks on Material Name & Action
+      row.getCell(2).value = { text: item.name, hyperlink: `#'${safeSheetName}'!A1`, tooltip: `Open ${item.name} ledger` };
+      row.getCell(2).font = { name: 'Calibri', size: 10, color: { argb: THEME.xl.blue }, underline: true, bold: true };
+      row.getCell(7).value = { text: 'Open Ledger →', hyperlink: `#'${safeSheetName}'!A1`, tooltip: `Open ${item.name} ledger` };
+      row.getCell(7).font = { name: 'Calibri', size: 9.5, color: { argb: THEME.xl.indigo }, underline: true, bold: true };
+
+      if (hasNeg) {
+        row.getCell(6).fill = xlFill(THEME.xl.roseSoft);
+        row.getCell(6).font = { name: 'Calibri', size: 10, bold: true, color: { argb: THEME.xl.rose } };
+      } else if (autoBalances.length > 0) {
+        row.getCell(6).fill = xlFill(THEME.xl.emeraldSoft);
+        row.getCell(6).font = { name: 'Calibri', size: 10, bold: true, color: { argb: THEME.xl.emerald } };
+      }
+      sno++;
+
+      // --- INDIVIDUAL ITEM SHEET ---
+      const itemCols = 9;
       const itemSheet = workbook.addWorksheet(safeSheetName);
-      
-      // Back to Index link
-      itemSheet.mergeCells('A1:G1');
-      const backCell = itemSheet.getCell('A1');
-      backCell.value = { text: '⬅ Back to Index', hyperlink: `#'Index'!A1` };
-      backCell.font = { name: 'Arial', size: 12, color: { argb: accentColor }, underline: true, italic: true };
-      backCell.alignment = { vertical: 'middle' };
-      itemSheet.getRow(1).height = 25;
 
-      // Item Title
-      itemSheet.mergeCells('A2:G2');
-      const itemTitle = itemSheet.getCell('A2');
+      // Row 1: Back to Index
+      itemSheet.mergeCells(1, 1, 1, itemCols);
+      const backCell = itemSheet.getCell(1, 1);
+      backCell.value = { text: '⬅ Back to Master Index', hyperlink: `#'Index'!A1` };
+      backCell.font = { name: 'Calibri', size: 10.5, color: { argb: THEME.xl.blue }, underline: true, bold: true };
+      backCell.fill = xlFill(THEME.xl.slate100);
+      backCell.alignment = { vertical: 'middle', indent: 1 };
+      itemSheet.getRow(1).height = 22;
+
+      // Row 2: Executive Title Banner
+      itemSheet.mergeCells(2, 1, 2, itemCols);
+      const itemTitle = itemSheet.getCell(2, 1);
       itemTitle.value = `MATERIAL LEDGER: ${item.name.toUpperCase()}`;
-      itemTitle.font = { name: 'Arial', size: 18, bold: true, color: { argb: 'FFFFFFFF' } };
-      itemTitle.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: primaryColor } };
+      itemTitle.font = { name: 'Calibri', size: 15, bold: true, color: { argb: THEME.xl.white } };
+      itemTitle.fill = xlFill(THEME.xl.navy);
       itemTitle.alignment = { horizontal: 'center', vertical: 'middle' };
-      itemSheet.getRow(2).height = 35;
+      itemTitle.border = { bottom: { style: 'medium', color: { argb: THEME.xl.gold } } };
+      itemSheet.getRow(2).height = 32;
 
-      // Summary Info
-      itemSheet.mergeCells('A3:G3');
-      const summaryCell = itemSheet.getCell('A3');
-      const summaryBalStr = autoBalStr ? `Calculated Balance: ${autoBalStr}  |  Manual Balance: ${balanceStr}` : `Approx Balance: ${balanceStr}`;
-      summaryCell.value = `Category: ${categoryName}  |  Total Inward: ${inStr || '0'}  |  Total Outward: ${outStr || '0'}  |  ${summaryBalStr}`;
-      summaryCell.font = { name: 'Arial', size: 12, bold: true, color: { argb: textColor } };
-      summaryCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: secondaryColor } };
+      // Row 3: Summary Strip
+      itemSheet.mergeCells(3, 1, 3, itemCols);
+      const summaryCell = itemSheet.getCell(3, 1);
+      const summaryBalStr = autoBalStr
+        ? `Calculated Balance: ${autoBalStr}  |  Manual Balance: ${balanceStr}`
+        : `Approx Balance: ${balanceStr}`;
+      summaryCell.value = `Category: ${categoryName}  •  Total Inward: ${inStr || '0'}  •  Total Outward: ${outStr || '0'}  •  ${summaryBalStr}`;
+      summaryCell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: THEME.xl.navy } };
+      summaryCell.fill = xlFill(THEME.xl.totalBg);
       summaryCell.alignment = { horizontal: 'center', vertical: 'middle' };
-      itemSheet.getRow(3).height = 30;
+      itemSheet.getRow(3).height = 24;
 
-      itemSheet.addRow([]); // Empty row
-
-      // Entries Table Headers
-      // Auto balance row (only when units match)
+      let eHdrRowNum = 5;
       if (autoBalances.length > 0) {
-        itemSheet.addRow([]); // spacing
-        const balLabelRow = itemSheet.addRow(['', 'CALCULATED BALANCE (Inward − Outward)', ...autoBalances.map(b => `${b.balance} ${b.unit}`), '', '', '']);
-        balLabelRow.eachCell((cell, col) => {
-          if (col === 2) {
-            cell.font = { name: 'Arial', size: 11, bold: true, color: { argb: 'FF1E3A8A' } };
-          } else if (col >= 3 && col < 3 + autoBalances.length) {
-            cell.font = { name: 'Arial', size: 12, bold: true, color: { argb: autoBalances[col - 3].balance >= 0 ? 'FF16A34A' : 'FFDC2626' } };
-          }
-          cell.alignment = { vertical: 'middle', horizontal: col >= 3 ? 'center' : 'left' };
+        const balRow = itemSheet.getRow(5);
+        balRow.values = ['', 'CALCULATED BALANCE (Inward − Outward)', ...autoBalances.map(b => `${b.balance} ${b.unit}`)];
+        balRow.height = 22;
+        balRow.getCell(2).font = { name: 'Calibri', size: 10, bold: true, color: { argb: THEME.xl.navy } };
+        autoBalances.forEach((b, bi) => {
+          const c = balRow.getCell(3 + bi);
+          c.font = { name: 'Calibri', size: 10.5, bold: true, color: { argb: b.balance >= 0 ? THEME.xl.emerald : THEME.xl.rose } };
+          c.fill = xlFill(b.balance >= 0 ? THEME.xl.emeraldSoft : THEME.xl.roseSoft);
+          c.alignment = { vertical: 'middle', horizontal: 'center' };
         });
-        balLabelRow.height = 22;
-        itemSheet.addRow([]); // spacing
+        eHdrRowNum = 7;
       }
 
-      const entryHeaders = ['Date', 'Type', 'Quantity', 'Unit', 'Lot Number', 'Details/Source', 'Firm/Buyer'];
-      const eHeaderRow = itemSheet.addRow(entryHeaders);
-      eHeaderRow.eachCell((cell) => {
-        cell.font = { name: 'Arial', size: 11, bold: true, color: { argb: 'FFFFFFFF' } };
-        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: accentColor } };
-        cell.alignment = { horizontal: 'center', vertical: 'middle' };
-        cell.border = {
-          top: { style: 'thin', color: { argb: 'FFD1D5DB' } },
-          bottom: { style: 'thin', color: { argb: 'FFD1D5DB' } },
-          left: { style: 'thin', color: { argb: 'FFD1D5DB' } },
-          right: { style: 'thin', color: { argb: 'FFD1D5DB' } }
-        };
-      });
-      eHeaderRow.height = 20;
+      const eHeaderRow = itemSheet.getRow(eHdrRowNum);
+      eHeaderRow.values = ['Date', 'Type', 'Quantity', 'Unit', 'Lot Number', 'Rate (₹)', 'Value (₹)', 'Details / Source', 'Firm / Buyer'];
+      styleExcelHeaderRow(eHeaderRow, THEME.xl.navy, itemCols);
 
       itemSheet.columns = [
-        { width: 20 },
-        { width: 15 },
-        { width: 15 },
-        { width: 10 },
-        { width: 20 },
-        { width: 30 },
-        { width: 30 }
+        { width: 18 }, { width: 12 }, { width: 13 }, { width: 9 }, { width: 18 },
+        { width: 13 }, { width: 15 }, { width: 24 }, { width: 24 },
       ];
 
-      // Combine and sort entries
+      const safeFmtDate = (d?: string) => {
+        if (!d) return '—';
+        const dt = new Date(d);
+        return Number.isNaN(dt.getTime()) ? d : format(dt, 'dd-MMM-yyyy');
+      };
       const allEntries = [
-        ...itemInwards.map(e => ({ ...e, _type: 'INWARD' as const, ts: new Date(e.date).getTime(), dateStr: format(new Date(e.date), 'dd-MMM-yyyy HH:mm') })),
-        ...itemOutwards.map(e => ({ ...e, _type: 'OUTWARD' as const, ts: new Date(e.dateDelivered).getTime(), dateStr: format(new Date(e.dateDelivered), 'dd-MMM-yyyy HH:mm') }))
+        ...itemInwards.map(e => ({ ...e, _type: 'INWARD' as const, ts: new Date(e.date || '1970-01-01').getTime(), dateStr: safeFmtDate(e.date) })),
+        ...itemOutwards.map(e => {
+          const dt = e.dateDelivered || e.dateSold;
+          return { ...e, _type: 'OUTWARD' as const, ts: new Date(dt || '1970-01-01').getTime(), dateStr: safeFmtDate(dt) };
+        }),
       ].sort((a, b) => a.ts - b.ts);
 
-      let rowNum = 0;
-      allEntries.forEach(entry => {
-        rowNum++;
+      allEntries.forEach((entry, idx) => {
         const isOutward = entry._type === 'OUTWARD';
         const qtyStr = isOutward ? `-${entry.quantity}` : `+${entry.quantity}`;
         const unitName = unitMap.get(entry.unitId) || '';
-        const lotNumber = (entry as any).lotNumber || '-';
-        const details = isOutward ? '-' : `${(entry as any).machineType || ''} ${(entry as any).coverType || ''}`.trim() || '-';
-        const firm = isOutward ? (entry as any).firmName : '-';
-        
-        const row = itemSheet.addRow([
-          entry.dateStr,
-          entry._type,
-          qtyStr,
-          unitName,
-          lotNumber,
-          details,
-          firm
-        ]);
+        const lotNumber = (entry as any).lotNumber || '—';
+        const rate = Number((entry as any).rate) || 0;
+        const val = isOutward
+          ? calcOutAmt(entry as OutwardEntry)
+          : (Number((entry as InwardEntry).totalValue) || rate * (Number(entry.quantity) || 0));
+        const details = isOutward ? '—' : `${(entry as any).machineType || ''} ${(entry as any).coverType || ''}`.trim() || '—';
+        const firm = isOutward ? (entry as any).firmName || '—' : '—';
 
-        row.eachCell((cell, colNumber) => {
-          cell.font = { name: 'Arial', size: 10, color: { argb: textColor }, bold: colNumber === 3 };
-          cell.alignment = { vertical: 'middle', horizontal: [3, 4, 5].includes(colNumber) ? 'center' : 'left' };
-          cell.border = { bottom: { style: 'thin', color: { argb: 'FFE5E7EB' } } };
-          
-          if (colNumber === 2) {
-             cell.font = { name: 'Arial', size: 10, bold: true, color: { argb: isOutward ? outwardColor : inwardColor } };
-          }
-          if (colNumber === 3) {
-             cell.font = { name: 'Arial', size: 11, bold: true, color: { argb: isOutward ? outwardColor : inwardColor } };
-          }
+        const row = itemSheet.getRow(eHdrRowNum + 1 + idx);
+        row.values = [entry.dateStr, entry._type, qtyStr, unitName, lotNumber, rate, val, details, firm];
+        styleExcelDataRow(row, idx, itemCols, {
+          centerCols: [1, 2, 3, 4, 5],
+          rightCols: [6, 7],
+          boldCols: [2, 3, 7],
         });
-        
-        if (rowNum % 2 === 0) {
-          row.eachCell(cell => {
-            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF8FAFC' } };
-          });
-        }
+        row.getCell(2).fill = xlFill(isOutward ? THEME.xl.roseSoft : THEME.xl.emeraldSoft);
+        row.getCell(2).font = { name: 'Calibri', size: 9.5, bold: true, color: { argb: isOutward ? THEME.xl.rose : THEME.xl.emerald } };
+        row.getCell(3).font = { name: 'Calibri', size: 10.5, bold: true, color: { argb: isOutward ? THEME.xl.rose : THEME.xl.emerald } };
+        row.getCell(6).numFmt = '₹#,##0.00;(₹#,##0.00);"-"';
+        row.getCell(7).numFmt = '₹#,##0.00;(₹#,##0.00);"-"';
       });
-      
+
       if (allEntries.length === 0) {
-        const emptyRow = itemSheet.addRow(['No entries found for this material.', '', '', '', '', '', '']);
-        itemSheet.mergeCells(`A${emptyRow.number}:G${emptyRow.number}`);
-        emptyRow.getCell(1).alignment = { horizontal: 'center' };
-        emptyRow.getCell(1).font = { italic: true, color: { argb: 'FF9CA3AF' } };
+        const emptyRow = itemSheet.getRow(eHdrRowNum + 1);
+        emptyRow.values = ['No inward or outward entries recorded for this material yet.'];
+        itemSheet.mergeCells(emptyRow.number, 1, emptyRow.number, itemCols);
+        emptyRow.getCell(1).alignment = { horizontal: 'center', vertical: 'middle' };
+        emptyRow.getCell(1).font = { name: 'Calibri', italic: true, color: { argb: THEME.xl.slate500 } };
+      } else {
+        itemSheet.autoFilter = { from: { row: eHdrRowNum, column: 1 }, to: { row: eHdrRowNum + allEntries.length, column: itemCols } };
       }
+
+      itemSheet.views = [{ state: 'frozen', ySplit: eHdrRowNum }];
+      configureExcelPrint(itemSheet, 'landscape', eHdrRowNum);
     }
 
-    // Export using ArrayBuffer and Blob
-    const buffer = await workbook.xlsx.writeBuffer();
-    const blob = new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
-    const url = window.URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `Premium_Scrap_Ledger_${format(new Date(), 'yyyy_MM_dd')}.xlsx`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    window.URL.revokeObjectURL(url);
+    indexSheet.autoFilter = { from: { row: idxHdrRowIdx, column: 1 }, to: { row: idxHdrRowIdx + sortedItems.length, column: idxCols } };
+    configureExcelPrint(indexSheet, 'landscape', idxHdrRowIdx);
+
+    await downloadWorkbook(workbook, `Scrap_Ledger_Master_${todaySlug()}.xlsx`);
+  };
+
+  const exportToPDF = () => {
+    const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
+    const calcOutAmt = (e: OutwardEntry) => {
+      const base = (Number(e.rate) || 0) * (Number(e.quantity) || 0);
+      const gst = base * ((Number(e.gstRate) || 0) / 100);
+      const tcs = e.tcsApplied ? (base + gst) * 0.01 : 0;
+      return Number(e.totalAmount) || (base + gst + tcs);
+    };
+
+    const sortedItems = [...items].sort((a, b) => a.name.localeCompare(b.name));
+    const totalOutVal = outwardEntries.reduce((s, e) => s + calcOutAmt(e), 0);
+
+    let y = drawPdfHeader(
+      doc,
+      'INVENTORY MASTER LEDGER — STOCK POSITION',
+      `Real-Time Material Inventory Summary • ${items.length} Materials across ${categories.length} Categories`,
+      'MASTER LEDGER'
+    );
+
+    y = drawPdfKpiCards(doc, y, [
+      { label: 'Active Materials', value: String(items.length), sub: `${categories.length} Categories`, accent: THEME.pdf.navy },
+      { label: 'Total Inward', value: totalInwardStr, sub: `${inwardEntries.length} receipt entries`, accent: THEME.pdf.emerald },
+      { label: 'Total Outward', value: totalOutwardStr, sub: `${outwardEntries.length} dispatch entries`, accent: THEME.pdf.amber },
+      { label: 'Outward Value', value: fmtINR(totalOutVal), sub: 'Recorded auction / sale value', accent: THEME.pdf.indigo },
+    ]);
+
+    const body = sortedItems.map((item, i) => {
+      const cat = catMap.get(item.categoryId)?.name || 'Unknown';
+      const itemIn = inwardEntries.filter(e => e.itemId === item.id);
+      const itemOut = outwardEntries.filter(e => e.itemId === item.id);
+      const inStr = Array.from(new Set(itemIn.map(e => e.unitId)))
+        .map(uid => `${itemIn.filter(e => e.unitId === uid).reduce((s, e) => s + e.quantity, 0)} ${unitMap.get(uid)}`)
+        .join(' | ') || '—';
+      const outStr = Array.from(new Set(itemOut.map(e => e.unitId)))
+        .map(uid => `${itemOut.filter(e => e.unitId === uid).reduce((s, e) => s + e.quantity, 0)} ${unitMap.get(uid)}`)
+        .join(' | ') || '—';
+      const autoBals = calcAutoBalance(itemIn, itemOut);
+      const manual = balances.find(b => b.itemId === item.id);
+      const balStr = autoBals.length > 0
+        ? autoBals.map(b => `${b.balance} ${b.unit}`).join(' | ')
+        : manual ? `${manual.approxBalance} ${unitMap.get(manual.unitId)}` : '—';
+      return [String(i + 1), item.name, cat, inStr, outStr, balStr, `${itemIn.length} / ${itemOut.length}`];
+    });
+
+    autoTable(doc, {
+      startY: y,
+      margin: { left: 12, right: 12, bottom: 14 },
+      head: [['#', 'Material Name', 'Category', 'Total Inward', 'Total Outward', 'Net / Approx Balance', 'In / Out']],
+      body,
+      styles: { fontSize: 7.8, cellPadding: 2.2, lineColor: THEME.pdf.slate200, lineWidth: 0.15, valign: 'middle' },
+      headStyles: { fillColor: THEME.pdf.navy, textColor: THEME.pdf.white, fontStyle: 'bold', halign: 'center' },
+      alternateRowStyles: { fillColor: THEME.pdf.zebra },
+      columnStyles: {
+        0: { halign: 'center', cellWidth: 10 },
+        1: { fontStyle: 'bold', cellWidth: 62 },
+        2: { cellWidth: 44 },
+        3: { halign: 'right', cellWidth: 44 },
+        4: { halign: 'right', cellWidth: 44 },
+        5: { halign: 'right', fontStyle: 'bold', cellWidth: 46 },
+        6: { halign: 'center', cellWidth: 22 },
+      },
+      didParseCell: (hookData) => {
+        if (hookData.section === 'body' && hookData.column.index === 5) {
+          const t = String(hookData.cell.raw || '');
+          if (t.includes('-')) {
+            hookData.cell.styles.fillColor = THEME.pdf.roseBg;
+            hookData.cell.styles.textColor = THEME.pdf.rose;
+          } else if (t !== '—') {
+            hookData.cell.styles.fillColor = THEME.pdf.emeraldBg;
+            hookData.cell.styles.textColor = THEME.pdf.emerald;
+          }
+        }
+      },
+    });
+
+    stampPdfFooters(doc, 'Inventory Master Ledger • Bhavnagar Workshop (Indian Railways)');
+    doc.save(`Scrap_Ledger_Master_${todaySlug()}.pdf`);
   };
   
   const handlePinSubmit = (e: any) => {
@@ -457,7 +567,6 @@ export function Dashboard() {
   });
   const totalInwardStr = Object.entries(inwardTotalsByUnit).map(([u, v]) => `${v.toFixed(1)} ${u}`).join(' + ') || '0';
   const totalOutwardStr = Object.entries(outwardTotalsByUnit).map(([u, v]) => `${v.toFixed(1)} ${u}`).join(' + ') || '0';
-  const totalBalance = balances.reduce((acc, curr) => acc + curr.approxBalance, 0).toFixed(1);
 
   return (
     <div className="animate-fade-in space-y-6">
@@ -479,8 +588,12 @@ export function Dashboard() {
             />
           </div>
           <button onClick={exportToExcel} className="flex items-center gap-1.5 px-3 py-2 bg-gradient-to-r from-emerald-500 to-emerald-600 rounded-lg shadow-sm hover:shadow-md hover:from-emerald-600 hover:to-emerald-700 transition-all text-white text-sm font-medium whitespace-nowrap">
-            <span className="material-symbols-outlined text-[16px]">download</span>
+            <span className="material-symbols-outlined text-[16px]">table_view</span>
             Excel
+          </button>
+          <button onClick={exportToPDF} className="flex items-center gap-1.5 px-3 py-2 bg-gradient-to-r from-rose-500 to-rose-600 rounded-lg shadow-sm hover:shadow-md hover:from-rose-600 hover:to-rose-700 transition-all text-white text-sm font-medium whitespace-nowrap">
+            <span className="material-symbols-outlined text-[16px]">picture_as_pdf</span>
+            PDF
           </button>
         </div>
       </div>

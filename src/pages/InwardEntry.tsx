@@ -188,7 +188,7 @@ export function InwardEntry() {
                   required
                 >
                   <option value="">-- Choose Material --</option>
-                  {items?.sort((a, b) => a.name.localeCompare(b.name)).map(item => (
+                  {[...(items || [])].sort((a, b) => a.name.localeCompare(b.name)).map(item => (
                     <option key={item.id} value={item.id}>{item.name}</option>
                   ))}
                 </select>

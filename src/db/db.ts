@@ -1,12 +1,13 @@
 import { useState, useEffect } from 'react';
-import { 
-  addToOfflineQueue, 
-  saveToCache, 
-  getFromCache, 
-  applyPendingQueueToCache, 
+import {
+  addToOfflineQueue,
+  saveToCache,
+  getFromCache,
+  applyPendingQueueToCache,
   getOfflineQueue,
   removeFromOfflineQueue
 } from './offlineSync';
+import { API_BASE, getAuthHeaders } from '../lib/apiClient';
 export interface Category {
   id?: number;
   name: string;
@@ -69,6 +70,10 @@ export interface OutwardEntry {
   weightPerNos?: number;
   rcCount?: number;
   fcCount?: number;
+  rate?: number;
+  gstRate?: number;
+  tcsApplied?: boolean;
+  totalAmount?: number;
 }
 
 export interface InventoryBalance {
@@ -179,10 +184,33 @@ export interface BvpMonthlyManualEntry {
   mp_rs: number;
 }
 
-const API_BASE = import.meta.env.PROD ? '/api' : 'http://localhost:5001/api';
-
 const listeners = new Set<() => void>();
-export const notifyChange = () => {
+// In-flight GET deduplication & short memory cache per endpoint
+const inflightGets = new Map<string, Promise<any>>();
+const memoryCache = new Map<string, { data: any; ts: number }>();
+const MEMORY_TTL_MS = 15_000;
+
+function getResourceBase(endpoint: string): string {
+  const clean = endpoint.split('?')[0];
+  const parts = clean.split('/').filter(Boolean);
+  return parts.length ? `/${parts[0]}` : clean;
+}
+
+export const invalidateCache = (endpoint?: string) => {
+  if (!endpoint) {
+    memoryCache.clear();
+    return;
+  }
+  const base = getResourceBase(endpoint);
+  for (const key of memoryCache.keys()) {
+    if (key === base || key.startsWith(base + '/') || key.startsWith(base + '?')) {
+      memoryCache.delete(key);
+    }
+  }
+};
+
+export const notifyChange = (endpoint?: string) => {
+  invalidateCache(endpoint);
   listeners.forEach(l => l());
 };
 
@@ -190,23 +218,28 @@ export const processOfflineQueue = async () => {
   if (!navigator.onLine) return;
   const queue = getOfflineQueue();
   if (queue.length === 0) return;
-  
+
   window.dispatchEvent(new Event('offline-sync-started'));
-  
+
   for (const req of queue) {
     try {
-      await fetch(`${API_BASE}${req.endpoint}`, {
+      const res = await fetch(`${API_BASE}${req.endpoint}`, {
         method: req.method,
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: req.body ? JSON.stringify(req.body) : undefined
       });
-      removeFromOfflineQueue(req.id);
+      // Only remove from queue if server succeeded (2xx) or client sent permanent 4xx error
+      if (res.ok || (res.status >= 400 && res.status < 500 && res.status !== 401 && res.status !== 429)) {
+        removeFromOfflineQueue(req.id);
+      } else {
+        console.warn(`Offline sync retryable status ${res.status} for`, req.endpoint);
+      }
     } catch (e) {
       console.error('Failed to sync offline request', req, e);
       if (!navigator.onLine) break;
     }
   }
-  
+
   window.dispatchEvent(new Event('offline-sync-finished'));
   notifyChange();
 };
@@ -214,8 +247,8 @@ export const processOfflineQueue = async () => {
 window.addEventListener('online', processOfflineQueue);
 
 async function apiFetch(endpoint: string, options?: RequestInit) {
-  const method = options?.method || 'GET';
-  
+  const method = (options?.method || 'GET').toUpperCase();
+
   if (!navigator.onLine) {
     if (method === 'GET') {
       const cached = getFromCache(endpoint);
@@ -223,47 +256,69 @@ async function apiFetch(endpoint: string, options?: RequestInit) {
       throw new Error('Offline and no cache available');
     } else {
       const req = addToOfflineQueue(endpoint, method, options?.body);
-      notifyChange();
-      return { id: req.id, ...JSON.parse((options?.body as string) || '{}'), _isPending: true };
+      notifyChange(endpoint);
+      let parsedBody: any = {};
+      try { parsedBody = JSON.parse((options?.body as string) || '{}'); } catch { parsedBody = {}; }
+      return { id: req.tempNumericId ?? req.id, ...parsedBody, _isPending: true };
     }
   }
 
-  try {
-    const res = await fetch(`${API_BASE}${endpoint}`, {
-      ...options,
-      headers: {
-        'Content-Type': 'application/json',
-        ...options?.headers
-      }
-    });
-    
-    if (!res.ok) {
-      const text = await res.text();
-      throw new Error(`API Error ${res.status}: ${text}`);
+  // Deduplicate concurrent GETs and serve warm memory cache
+  if (method === 'GET') {
+    const cachedMem = memoryCache.get(endpoint);
+    if (cachedMem && Date.now() - cachedMem.ts < MEMORY_TTL_MS) {
+      return applyPendingQueueToCache(endpoint, cachedMem.data);
     }
-    
-    const data = await res.json();
-    
-    if (method === 'GET') {
-      saveToCache(endpoint, data);
-      return applyPendingQueueToCache(endpoint, data);
-    } else {
-      notifyChange();
-    }
-    return data;
-  } catch (err: any) {
-    if (err.message === 'Failed to fetch' || err.name === 'TypeError') {
-      if (method === 'GET') {
-        const cached = getFromCache(endpoint);
-        if (cached) return applyPendingQueueToCache(endpoint, cached);
-      } else {
-        const req = addToOfflineQueue(endpoint, method, options?.body);
-        notifyChange();
-        return { id: req.id, ...JSON.parse((options?.body as string) || '{}'), _isPending: true };
-      }
-    }
-    throw err;
+    const existingPromise = inflightGets.get(endpoint);
+    if (existingPromise) return existingPromise;
   }
+
+  const run = (async () => {
+    try {
+      const res = await fetch(`${API_BASE}${endpoint}`, {
+        ...options,
+        headers: getAuthHeaders({
+          'Content-Type': 'application/json',
+          ...(options?.headers as Record<string, string> | undefined)
+        })
+      });
+
+      if (!res.ok) {
+        const text = await res.text();
+        throw new Error(`API Error ${res.status}: ${text}`);
+      }
+
+      const data = await res.json();
+
+      if (method === 'GET') {
+        memoryCache.set(endpoint, { data, ts: Date.now() });
+        saveToCache(endpoint, data);
+        return applyPendingQueueToCache(endpoint, data);
+      } else {
+        notifyChange(endpoint);
+      }
+      return data;
+    } catch (err: any) {
+      if (err.message === 'Failed to fetch' || err.name === 'TypeError') {
+        if (method === 'GET') {
+          const cached = getFromCache(endpoint);
+          if (cached) return applyPendingQueueToCache(endpoint, cached);
+        } else {
+          const req = addToOfflineQueue(endpoint, method, options?.body);
+          notifyChange(endpoint);
+          let parsedBody: any = {};
+          try { parsedBody = JSON.parse((options?.body as string) || '{}'); } catch { parsedBody = {}; }
+          return { id: req.tempNumericId ?? req.id, ...parsedBody, _isPending: true };
+        }
+      }
+      throw err;
+    } finally {
+      if (method === 'GET') inflightGets.delete(endpoint);
+    }
+  })();
+
+  if (method === 'GET') inflightGets.set(endpoint, run);
+  return run;
 }
 
 export function useLiveQuery<T>(queryFn: () => Promise<T>, deps: any[] = []): T | undefined {
@@ -392,6 +447,26 @@ export const db = {
   bvpDeleteSession: (session: string) => apiFetch(`/bvp/session/${encodeURIComponent(session)}`, { method: 'DELETE' }),
   bvpGetBatches: () => apiFetch('/bvp/batches'),
   bvpInit: () => apiFetch('/bvp/init', { method: 'POST', body: JSON.stringify({}) }),
+  // ========== Contracts, Tasks, Audit Logs, Trash & Full Backup ==========
+  contracts: {
+    toArray: (): Promise<any[]> => apiFetch('/contracts'),
+    sync: (contracts: any[]) => apiFetch('/contracts/sync', { method: 'PUT', body: JSON.stringify({ contracts }) }),
+    delete: (id: string) => apiFetch(`/contracts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  },
+  tasks: {
+    toArray: (): Promise<any[]> => apiFetch('/tasks'),
+    sync: (tasks: any[]) => apiFetch('/tasks/sync', { method: 'PUT', body: JSON.stringify({ tasks }) }),
+  },
+  auditLogs: {
+    toArray: (limit = 100): Promise<any[]> => apiFetch(`/audit-logs?limit=${limit}`),
+  },
+  trash: {
+    toArray: (): Promise<any[]> => apiFetch('/trash'),
+    restore: (id: string) => apiFetch(`/trash/${encodeURIComponent(id)}/restore`, { method: 'POST', body: JSON.stringify({}) }),
+    permanentDelete: (id: string) => apiFetch(`/trash/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  },
+  fullBackupExport: (): Promise<any> => apiFetch('/backup/full'),
+  fullBackupRestore: (payload: any): Promise<any> => apiFetch('/backup', { method: 'POST', body: JSON.stringify(payload) }),
   transaction: async (mode: string, tables: any[], fn: () => Promise<void>) => {
     // Just run the function, ignore Dexie transactions
     await fn();

@@ -261,11 +261,13 @@ function FloatingParticles({ canvasRef }: { canvasRef: React.RefObject<HTMLCanva
     initParticles();
     animate();
 
+    const handleResize = () => { resize(); initParticles(); };
+
     canvas.addEventListener('mousemove', handleMouseMove);
     canvas.addEventListener('mouseleave', handleMouseLeave);
     canvas.addEventListener('touchmove', handleTouchMove, { passive: true });
     canvas.addEventListener('touchend', handleTouchEnd);
-    window.addEventListener('resize', () => { resize(); initParticles(); });
+    window.addEventListener('resize', handleResize);
 
     return () => {
       cancelAnimationFrame(animationId);
@@ -273,6 +275,7 @@ function FloatingParticles({ canvasRef }: { canvasRef: React.RefObject<HTMLCanva
       canvas.removeEventListener('mouseleave', handleMouseLeave);
       canvas.removeEventListener('touchmove', handleTouchMove);
       canvas.removeEventListener('touchend', handleTouchEnd);
+      window.removeEventListener('resize', handleResize);
     };
   }, [canvasRef]);
 
@@ -343,7 +346,7 @@ export function LoginPage() {
 
     await new Promise(resolve => setTimeout(resolve, 900));
 
-    if (loginApp(username, password)) {
+    if (await loginApp(username, password)) {
       setSuccessAnim(true);
       await new Promise(resolve => setTimeout(resolve, 700));
     } else {

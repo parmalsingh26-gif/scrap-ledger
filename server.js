@@ -3,6 +3,7 @@ import mongoose from 'mongoose';
 import cors from 'cors';
 import dotenv from 'dotenv';
 import path from 'path';
+import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { v2 as cloudinary } from 'cloudinary';
 import multer from 'multer';
@@ -48,9 +49,90 @@ const upload = multer({
 
 const app = express();
 app.use(cors());
+// Basic security headers (zero-dependency)
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
 // Increase payload limit for backups
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ limit: '50mb', extended: true }));
+
+// ========== Lightweight Crypto Auth & Rate Limit ==========
+const TOKEN_SECRET = process.env.AUTH_SECRET || process.env.MONGODB_URI || 'scrap-ledger-default-secret-key-v2';
+const TOKEN_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+const authAttempts = new Map();
+
+function hashSecret(plain, salt = crypto.randomBytes(16).toString('hex')) {
+  const derived = crypto.scryptSync(String(plain), salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+function verifySecret(plain, stored) {
+  if (!stored || !stored.includes(':')) return false;
+  const [salt, key] = stored.split(':');
+  const derived = crypto.scryptSync(String(plain), salt, 64).toString('hex');
+  return crypto.timingSafeEqual(Buffer.from(key, 'hex'), Buffer.from(derived, 'hex'));
+}
+
+function signToken(payload) {
+  const data = Buffer.from(JSON.stringify({ ...payload, exp: Date.now() + TOKEN_TTL_MS })).toString('base64url');
+  const sig = crypto.createHmac('sha256', TOKEN_SECRET).update(data).digest('base64url');
+  return `${data}.${sig}`;
+}
+
+function verifyToken(token) {
+  if (!token || typeof token !== 'string' || !token.includes('.')) return null;
+  const [data, sig] = token.split('.');
+  const expected = crypto.createHmac('sha256', TOKEN_SECRET).update(data).digest('base64url');
+  if (sig.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(data, 'base64url').toString('utf8'));
+    if (parsed.exp && Date.now() > parsed.exp) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function attachUser(req, res, next) {
+  const authHeader = req.headers.authorization || '';
+  if (authHeader.startsWith('Bearer ')) {
+    const user = verifyToken(authHeader.slice(7).trim());
+    if (user) req.user = user;
+  }
+  next();
+}
+app.use(attachUser);
+
+// Enforce API auth on protected routes when STRICT_API_AUTH is enabled or token is provided
+function requireAuth(req, res, next) {
+  if (req.user) return next();
+  if (process.env.STRICT_API_AUTH === 'true') {
+    return res.status(401).json({ error: 'Authentication required' });
+  }
+  return next();
+}
+
+function rateLimitAuth(req, res, next) {
+  const ip = req.ip || req.socket?.remoteAddress || 'unknown';
+  const now = Date.now();
+  const entry = authAttempts.get(ip) || { count: 0, resetAt: now + 15 * 60 * 1000 };
+  if (now > entry.resetAt) {
+    entry.count = 0;
+    entry.resetAt = now + 15 * 60 * 1000;
+  }
+  entry.count += 1;
+  authAttempts.set(ip, entry);
+  if (entry.count > 30) {
+    return res.status(429).json({ error: 'Too many attempts. Please wait a few minutes.' });
+  }
+  next();
+}
 
 const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/scrapyard';
 
@@ -124,9 +206,17 @@ const OutwardSchema = new mongoose.Schema({
     quantity: Number,
     isFinal: Boolean,
   }],
-  // Outward rate fields
+  // Outward rate & billing fields
   rate: Number,
+  gstRate: Number,
+  tcsApplied: Boolean,
+  totalAmount: Number,
 });
+InwardSchema.index({ itemId: 1, date: -1 });
+InwardSchema.index({ lotNumber: 1 });
+OutwardSchema.index({ itemId: 1, dateDelivered: -1 });
+OutwardSchema.index({ lotNumber: 1 });
+OutwardSchema.index({ dateSold: -1 });
 const Outward = mongoose.model('OutwardEntry', OutwardSchema);
 
 const InventoryBalanceSchema = new mongoose.Schema({
@@ -158,6 +248,8 @@ const BvpScrapEntrySchema = new mongoose.Schema({
   amount: Number,
   remarks: String
 });
+BvpScrapEntrySchema.index({ session: 1, date_from: -1 });
+BvpScrapEntrySchema.index({ lot: 1 });
 const BvpScrapEntry = mongoose.model('BvpScrapEntry', BvpScrapEntrySchema);
 
 const BvpCoachEntrySchema = new mongoose.Schema({
@@ -243,13 +335,109 @@ const BvpMonthlyManualEntrySchema = new mongoose.Schema({
 }, { timestamps: true });
 const BvpMonthlyManualEntry = mongoose.model('BvpMonthlyManualEntry', BvpMonthlyManualEntrySchema);
 
+// ========== Atomic Counter, Audit Log, Trash & Auth Config ==========
+const CounterSchema = new mongoose.Schema({
+  _id: { type: String, required: true },
+  seq: { type: Number, default: 0 }
+});
+const Counter = mongoose.model('Counter', CounterSchema);
+
+const AuditLogSchema = new mongoose.Schema({
+  action: { type: String, required: true }, // CREATE | UPDATE | DELETE | RESTORE | BACKUP | LOCK
+  collection: { type: String, required: true },
+  recordId: { type: String },
+  user: { type: String, default: 'admin' },
+  summary: { type: String },
+  before: { type: mongoose.Schema.Types.Mixed },
+  after: { type: mongoose.Schema.Types.Mixed },
+  timestamp: { type: Date, default: Date.now }
+});
+AuditLogSchema.index({ timestamp: -1 });
+const AuditLog = mongoose.model('AuditLog', AuditLogSchema);
+
+const TrashItemSchema = new mongoose.Schema({
+  collection: { type: String, required: true },
+  recordId: { type: String, required: true },
+  label: { type: String },
+  data: { type: mongoose.Schema.Types.Mixed, required: true },
+  deletedBy: { type: String, default: 'admin' },
+  deletedAt: { type: Date, default: Date.now }
+});
+TrashItemSchema.index({ deletedAt: -1 });
+const TrashItem = mongoose.model('TrashItem', TrashItemSchema);
+
+const AppAuthConfigSchema = new mongoose.Schema({
+  _id: { type: String, default: 'singleton' },
+  username: { type: String, default: 'admin' },
+  passwordHash: { type: String, required: true },
+  adminPinHash: { type: String, required: true },
+  notebookPinHash: { type: String, required: true },
+  updatedAt: { type: Date, default: Date.now }
+});
+const AppAuthConfig = mongoose.model('AppAuthConfig', AppAuthConfigSchema);
+
+async function getOrInitAuthConfig() {
+  let cfg = await AppAuthConfig.findById('singleton');
+  if (!cfg) {
+    cfg = await AppAuthConfig.create({
+      _id: 'singleton',
+      username: 'admin',
+      passwordHash: hashSecret(process.env.DEFAULT_APP_PASSWORD || 'admin123'),
+      adminPinHash: hashSecret(process.env.DEFAULT_ADMIN_PIN || '1234'),
+      notebookPinHash: hashSecret(process.env.DEFAULT_NOTEBOOK_PIN || '1232'),
+    });
+  }
+  return cfg;
+}
+
+async function logAudit(entry) {
+  try {
+    await AuditLog.create(entry);
+  } catch (err) {
+    console.warn('AuditLog write warning:', err.message);
+  }
+}
+
 async function getNextId(model) {
-  const last = await model.findOne().sort('-id');
-  return last && last.id ? last.id + 1 : 1;
+  const key = model.modelName;
+  const existingCounter = await Counter.findById(key);
+  if (!existingCounter) {
+    const last = await model.findOne().sort('-id');
+    const base = last && typeof last.id === 'number' ? last.id : 0;
+    try {
+      await Counter.create({ _id: key, seq: base });
+    } catch {
+      // race on creation: safe to ignore and increment below
+    }
+  }
+  const counter = await Counter.findOneAndUpdate(
+    { _id: key },
+    { $inc: { seq: 1 } },
+    { new: true, upsert: true }
+  );
+  return counter.seq;
+}
+
+function buildUpdateOps(body) {
+  const $set = {};
+  const $unset = {};
+  for (const [k, v] of Object.entries(body || {})) {
+    if (k === '_id' || k === '__v') continue;
+    if (v === null) {
+      $unset[k] = '';
+    } else {
+      $set[k] = v;
+    }
+  }
+  const ops = {};
+  if (Object.keys($set).length) ops.$set = $set;
+  if (Object.keys($unset).length) ops.$unset = $unset;
+  return ops;
 }
 
 function makeApi(model) {
   const router = express.Router();
+  const colName = model.modelName;
   router.get('/', async (req, res) => {
     try {
       res.json(await model.find({}, '-_id -__v').sort('id'));
@@ -258,19 +446,34 @@ function makeApi(model) {
       res.status(500).json({ error: 'Failed to fetch records' });
     }
   });
-  router.post('/', async (req, res) => {
+  router.post('/', requireAuth, async (req, res) => {
     try {
-      const data = req.body;
+      const data = { ...req.body };
       if (model !== InventoryBalance && !data.id) {
         data.id = await getNextId(model);
+      } else if (typeof data.id === 'number' && model !== InventoryBalance) {
+        // Keep atomic counter in sync if explicit numeric id was provided
+        await Counter.findOneAndUpdate(
+          { _id: colName },
+          { $max: { seq: data.id } },
+          { upsert: true }
+        ).catch(() => {});
       }
       const doc = new model(data);
       await doc.save();
       
-      // remove _id and __v before returning
       const ret = doc.toObject();
       delete ret._id;
       delete ret.__v;
+
+      logAudit({
+        action: 'CREATE',
+        collection: colName,
+        recordId: String(ret.id ?? ret.itemId ?? ''),
+        user: req.user?.username || 'admin',
+        summary: `Created ${colName} #${ret.id ?? ret.itemId ?? ''}`,
+        after: ret
+      });
       
       res.json(ret);
     } catch (err) {
@@ -278,22 +481,54 @@ function makeApi(model) {
       res.status(500).json({ error: 'Failed to create record' });
     }
   });
-  router.put('/:id', async (req, res) => {
+  router.put('/:id', requireAuth, async (req, res) => {
     try {
       const id = Number(req.params.id);
+      if (Number.isNaN(id)) return res.status(400).json({ error: 'Invalid numeric id' });
       const filter = model === InventoryBalance ? { itemId: id } : { id };
-      await model.findOneAndUpdate(filter, req.body, { upsert: true });
+      const before = await model.findOne(filter, '-_id -__v').lean();
+      const updateOps = buildUpdateOps(req.body);
+      const updated = await model.findOneAndUpdate(filter, Object.keys(updateOps).length ? updateOps : req.body, { upsert: true, new: true });
+
+      logAudit({
+        action: 'UPDATE',
+        collection: colName,
+        recordId: String(id),
+        user: req.user?.username || 'admin',
+        summary: `Updated ${colName} #${id}`,
+        before,
+        after: updated ? (() => { const o = updated.toObject(); delete o._id; delete o.__v; return o; })() : req.body
+      });
       res.json({ success: true });
     } catch (err) {
       console.error('PUT error:', err);
       res.status(500).json({ error: 'Failed to update record' });
     }
   });
-  router.delete('/:id', async (req, res) => {
+  router.delete('/:id', requireAuth, async (req, res) => {
     try {
       const id = Number(req.params.id);
+      if (Number.isNaN(id)) return res.status(400).json({ error: 'Invalid numeric id' });
       const filter = model === InventoryBalance ? { itemId: id } : { id };
+      const existing = await model.findOne(filter, '-_id -__v').lean();
+      if (existing) {
+        await TrashItem.create({
+          collection: colName,
+          recordId: String(id),
+          label: existing.name || existing.lotNumber || `${colName} #${id}`,
+          data: existing,
+          deletedBy: req.user?.username || 'admin'
+        }).catch(() => {});
+      }
       await model.findOneAndDelete(filter);
+      logAudit({
+        action: 'DELETE',
+        collection: colName,
+        recordId: String(id),
+        user: req.user?.username || 'admin',
+        summary: `Deleted ${colName} #${id}`,
+        before: existing
+      });
       res.json({ success: true });
     } catch (err) {
       console.error('DELETE error:', err);
@@ -302,6 +537,81 @@ function makeApi(model) {
   });
   return router;
 }
+
+// ========== Auth API Routes ==========
+app.post('/api/auth/login', rateLimitAuth, async (req, res) => {
+  try {
+    const { username, password } = req.body || {};
+    if (!username || !password) return res.status(400).json({ error: 'Username and password required' });
+    const cfg = await getOrInitAuthConfig();
+    if (username === cfg.username && verifySecret(password, cfg.passwordHash)) {
+      const token = signToken({ username: cfg.username, role: 'admin' });
+      return res.json({ success: true, token, username: cfg.username, role: 'admin' });
+    }
+    return res.status(401).json({ error: 'Invalid credentials' });
+  } catch (err) {
+    console.error('Auth login error:', err);
+    res.status(500).json({ error: 'Login failed' });
+  }
+});
+
+app.post('/api/auth/verify-pin', rateLimitAuth, async (req, res) => {
+  try {
+    const { type = 'admin', pin } = req.body || {};
+    if (!pin) return res.status(400).json({ error: 'PIN required' });
+    const cfg = await getOrInitAuthConfig();
+    const hash = type === 'notebook' ? cfg.notebookPinHash : cfg.adminPinHash;
+    const valid = verifySecret(pin, hash);
+    if (!valid) return res.status(401).json({ success: false, error: 'Incorrect PIN' });
+    return res.json({ success: true });
+  } catch (err) {
+    console.error('Verify PIN error:', err);
+    res.status(500).json({ error: 'Verification failed' });
+  }
+});
+
+app.post('/api/auth/change-password', requireAuth, rateLimitAuth, async (req, res) => {
+  try {
+    const { oldPassword, newPassword } = req.body || {};
+    if (!oldPassword || !newPassword || newPassword.length < 4) {
+      return res.status(400).json({ error: 'Valid old and new password (min 4 chars) required' });
+    }
+    const cfg = await getOrInitAuthConfig();
+    if (!verifySecret(oldPassword, cfg.passwordHash)) {
+      return res.status(401).json({ error: 'Current password is incorrect' });
+    }
+    cfg.passwordHash = hashSecret(newPassword);
+    cfg.updatedAt = new Date();
+    await cfg.save();
+    logAudit({ action: 'UPDATE', collection: 'AppAuthConfig', recordId: 'password', user: req.user?.username || 'admin', summary: 'Changed login password' });
+    return res.json({ success: true });
+  } catch (err) {
+    console.error('Change password error:', err);
+    res.status(500).json({ error: 'Failed to change password' });
+  }
+});
+
+app.post('/api/auth/change-pin', requireAuth, rateLimitAuth, async (req, res) => {
+  try {
+    const { type = 'admin', oldPin, newPin } = req.body || {};
+    if (!oldPin || !newPin || String(newPin).length !== 4) {
+      return res.status(400).json({ error: 'Valid 4-digit old and new PIN required' });
+    }
+    const cfg = await getOrInitAuthConfig();
+    const field = type === 'notebook' ? 'notebookPinHash' : 'adminPinHash';
+    if (!verifySecret(oldPin, cfg[field])) {
+      return res.status(401).json({ error: 'Current PIN is incorrect' });
+    }
+    cfg[field] = hashSecret(newPin);
+    cfg.updatedAt = new Date();
+    await cfg.save();
+    logAudit({ action: 'UPDATE', collection: 'AppAuthConfig', recordId: type + 'Pin', user: req.user?.username || 'admin', summary: `Changed ${type} PIN` });
+    return res.json({ success: true });
+  } catch (err) {
+    console.error('Change PIN error:', err);
+    res.status(500).json({ error: 'Failed to change PIN' });
+  }
+});
 
 app.use('/api/categories', makeApi(Category));
 app.use('/api/units', makeApi(Unit));
@@ -643,27 +953,88 @@ app.post('/api/init', async (req, res) => {
   res.json({ success: true });
 });
 
-app.post('/api/backup', async (req, res) => {
+app.get('/api/backup/full', requireAuth, async (req, res) => {
   try {
-    const { categories, items, units, inwardEntries, outwardEntries, inventoryBalances } = req.body;
-    await Category.deleteMany({});
-    if(categories?.length) await Category.insertMany(categories);
-    
-    await Item.deleteMany({});
-    if(items?.length) await Item.insertMany(items);
-    
-    await Unit.deleteMany({});
-    if(units?.length) await Unit.insertMany(units);
-    
-    await Inward.deleteMany({});
-    if(inwardEntries?.length) await Inward.insertMany(inwardEntries);
-    
-    await Outward.deleteMany({});
-    if(outwardEntries?.length) await Outward.insertMany(outwardEntries);
-    
-    await InventoryBalance.deleteMany({});
-    if(inventoryBalances?.length) await InventoryBalance.insertMany(inventoryBalances);
-    
+    const [
+      categories, items, units, firmMasters, inwardEntries, outwardEntries, inventoryBalances,
+      bvpScrapEntries, bvpCoachEntries, bvpSurveyEntries, bvpMpEntries, bvpMonthlyManualEntries,
+      mcrExtras, mcrEdits, attendanceRegisters, contracts, tasks
+    ] = await Promise.all([
+      Category.find({}, '-_id -__v').lean(),
+      Item.find({}, '-_id -__v').lean(),
+      Unit.find({}, '-_id -__v').lean(),
+      FirmMaster.find({}, '-_id -__v').lean(),
+      Inward.find({}, '-_id -__v').lean(),
+      Outward.find({}, '-_id -__v').lean(),
+      InventoryBalance.find({}, '-_id -__v').lean(),
+      BvpScrapEntry.find({}, '-_id -__v').lean(),
+      BvpCoachEntry.find({}, '-_id -__v').lean(),
+      BvpSurveyEntry.find({}, '-_id -__v').lean(),
+      BvpMpEntry.find({}, '-_id -__v').lean(),
+      BvpMonthlyManualEntry.find({}, '-_id -__v').lean(),
+      McrExtra.find({}, '-_id -__v').lean(),
+      McrEdit.find({}, '-_id -__v').lean(),
+      AttendanceRegister.find({}, '-_id -__v').lean(),
+      Contract.find({}, '-_id -__v').lean(),
+      TaskModel.find({}, '-_id -__v').lean(),
+    ]);
+    res.json({
+      version: 2,
+      timestamp: new Date().toISOString(),
+      categories, items, units, firmMasters, inwardEntries, outwardEntries, inventoryBalances,
+      bvpScrapEntries, bvpCoachEntries, bvpSurveyEntries, bvpMpEntries, bvpMonthlyManualEntries,
+      mcrExtras, mcrEdits, attendanceRegisters, contracts, tasks
+    });
+  } catch (err) {
+    console.error('Full backup export error:', err);
+    res.status(500).json({ error: 'Backup export failed', details: String(err) });
+  }
+});
+
+app.post('/api/backup', requireAuth, async (req, res) => {
+  try {
+    const {
+      categories, items, units, firmMasters, inwardEntries, outwardEntries, inventoryBalances,
+      bvpScrapEntries, bvpCoachEntries, bvpSurveyEntries, bvpMpEntries, bvpMonthlyManualEntries,
+      mcrExtras, mcrEdits, attendanceRegisters, contracts, tasks
+    } = req.body;
+
+    const replaceCol = async (Model, arr) => {
+      if (!Array.isArray(arr)) return;
+      await Model.deleteMany({});
+      if (arr.length) await Model.insertMany(arr, { ordered: false });
+      // Sync atomic counter for numeric-id models
+      const maxId = arr.reduce((m, x) => (typeof x.id === 'number' && x.id > m ? x.id : m), 0);
+      if (maxId > 0) {
+        await Counter.findOneAndUpdate({ _id: Model.modelName }, { seq: maxId }, { upsert: true });
+      }
+    };
+
+    await replaceCol(Category, categories);
+    await replaceCol(Item, items);
+    await replaceCol(Unit, units);
+    await replaceCol(FirmMaster, firmMasters);
+    await replaceCol(Inward, inwardEntries);
+    await replaceCol(Outward, outwardEntries);
+    await replaceCol(InventoryBalance, inventoryBalances);
+    await replaceCol(BvpScrapEntry, bvpScrapEntries);
+    await replaceCol(BvpCoachEntry, bvpCoachEntries);
+    await replaceCol(BvpSurveyEntry, bvpSurveyEntries);
+    await replaceCol(BvpMpEntry, bvpMpEntries);
+    await replaceCol(BvpMonthlyManualEntry, bvpMonthlyManualEntries);
+    await replaceCol(McrExtra, mcrExtras);
+    await replaceCol(McrEdit, mcrEdits);
+    await replaceCol(AttendanceRegister, attendanceRegisters);
+    await replaceCol(Contract, contracts);
+    await replaceCol(TaskModel, tasks);
+
+    logAudit({
+      action: 'BACKUP',
+      collection: 'Database',
+      recordId: 'restore',
+      user: req.user?.username || 'admin',
+      summary: 'Restored database from JSON backup'
+    });
     res.json({ success: true });
   } catch (err) {
     console.error('Backup restore error:', err);
@@ -685,6 +1056,7 @@ const DocumentSchema = new mongoose.Schema({
   uploadedBy: { type: String, default: 'User' },
   tags: [String]
 });
+DocumentSchema.index({ folder: 1, uploadedAt: -1 });
 const Document = mongoose.model('Document', DocumentSchema);
 
 const FolderSchema = new mongoose.Schema({
@@ -958,17 +1330,24 @@ app.get('/api/mcr/:section/edits', async (req, res) => {
   }
 });
 
-// POST — save an edit for a base row
-app.post('/api/mcr/:section/edits', async (req, res) => {
+// POST — save an edit for a base row (merges with existing edits instead of overwriting)
+app.post('/api/mcr/:section/edits', requireAuth, async (req, res) => {
   try {
-    const { rowId, data } = req.body;
+    const { rowId, data, replace = false } = req.body;
     if (!rowId) return res.status(400).json({ error: 'rowId required' });
+    let mergedData = data || {};
+    if (!replace) {
+      const existing = await McrEdit.findOne({ section: req.params.section, rowId }).lean();
+      if (existing && existing.data && typeof existing.data === 'object') {
+        mergedData = { ...existing.data, ...mergedData };
+      }
+    }
     await McrEdit.findOneAndUpdate(
       { section: req.params.section, rowId },
-      { section: req.params.section, rowId, data, updatedAt: new Date() },
+      { section: req.params.section, rowId, data: mergedData, updatedAt: new Date() },
       { upsert: true, returnDocument: 'after' }
     );
-    res.json({ success: true });
+    res.json({ success: true, data: mergedData });
   } catch (err) {
     console.error('MCR edits POST error:', err);
     res.status(500).json({ error: 'Failed to save MCR edit' });
@@ -1054,6 +1433,9 @@ const AttendanceRegisterSchema = new mongoose.Schema({
   year: { type: Number, required: true },
   month: { type: Number, required: true }, // 0-indexed (0=Jan, 6=Jul)
   employees: [AttendanceEmployeeSchema],
+  tsHeader: { type: mongoose.Schema.Types.Mixed, default: undefined },
+  locked: { type: Boolean, default: false },
+  holidays: { type: [Number], default: [] },
   updatedAt: { type: Date, default: Date.now },
 });
 AttendanceRegisterSchema.index({ year: 1, month: 1 }, { unique: true });
@@ -1073,21 +1455,268 @@ app.get('/api/attendance/:year/:month', async (req, res) => {
 });
 
 // PUT — upsert (save/update) attendance employees for a given year & month
-app.put('/api/attendance/:year/:month', async (req, res) => {
+app.put('/api/attendance/:year/:month', requireAuth, async (req, res) => {
   try {
     const year = parseInt(req.params.year, 10);
     const month = parseInt(req.params.month, 10);
     const { employees } = req.body;
     if (!Array.isArray(employees)) return res.status(400).json({ error: 'employees array required' });
+    const existing = await AttendanceRegister.findOne({ year, month }).lean();
+    if (existing?.locked) {
+      return res.status(423).json({ error: 'This month is locked. Unlock it first to make changes.' });
+    }
     await AttendanceRegister.findOneAndUpdate(
       { year, month },
-      { year, month, employees, updatedAt: new Date() },
+      { $set: { year, month, employees, updatedAt: new Date() } },
       { upsert: true, returnDocument: 'after' }
     );
     res.json({ success: true });
   } catch (err) {
     console.error('Attendance PUT error:', err);
     res.status(500).json({ error: 'Failed to save attendance data' });
+  }
+});
+
+// GET — fetch attendance month metadata (tsHeader, locked, holidays)
+app.get('/api/attendance/:year/:month/meta', async (req, res) => {
+  try {
+    const year = parseInt(req.params.year, 10);
+    const month = parseInt(req.params.month, 10);
+    const doc = await AttendanceRegister.findOne({ year, month }, 'tsHeader locked holidays updatedAt').lean();
+    res.json({
+      tsHeader: doc?.tsHeader || null,
+      locked: !!doc?.locked,
+      holidays: Array.isArray(doc?.holidays) ? doc.holidays : [],
+      updatedAt: doc?.updatedAt || null
+    });
+  } catch (err) {
+    console.error('Attendance meta GET error:', err);
+    res.status(500).json({ error: 'Failed to fetch attendance metadata' });
+  }
+});
+
+// PUT — update attendance month metadata (tsHeader, locked, holidays)
+app.put('/api/attendance/:year/:month/meta', requireAuth, async (req, res) => {
+  try {
+    const year = parseInt(req.params.year, 10);
+    const month = parseInt(req.params.month, 10);
+    const { tsHeader, locked, holidays } = req.body || {};
+    const $set = { updatedAt: new Date() };
+    if (tsHeader !== undefined) $set.tsHeader = tsHeader;
+    if (typeof locked === 'boolean') $set.locked = locked;
+    if (Array.isArray(holidays)) $set.holidays = holidays;
+    await AttendanceRegister.findOneAndUpdate(
+      { year, month },
+      { $set, $setOnInsert: { year, month, employees: [] } },
+      { upsert: true, returnDocument: 'after' }
+    );
+    if (typeof locked === 'boolean') {
+      logAudit({
+        action: 'LOCK',
+        collection: 'AttendanceRegister',
+        recordId: `${year}-${month + 1}`,
+        user: req.user?.username || 'admin',
+        summary: `${locked ? 'Locked' : 'Unlocked'} attendance ${year}-${month + 1}`
+      });
+    }
+    res.json({ success: true });
+  } catch (err) {
+    console.error('Attendance meta PUT error:', err);
+    res.status(500).json({ error: 'Failed to save attendance metadata' });
+  }
+});
+
+// ========== Contracts Cloud Storage (Equipment & Manpower) ==========
+const ContractSchema = new mongoose.Schema({
+  id: { type: String, required: true, unique: true },
+  type: { type: String, enum: ['equipment', 'manpower'], required: true },
+  status: { type: String, default: 'active' },
+  name: String,
+  firm: String,
+  loaNo: String,
+  loaDate: String,
+  expiryDate: String,
+  natureOfWork: String,
+  unit: String,
+  timeMode: String,
+  sanctionedQty: mongoose.Schema.Types.Mixed,
+  ratePerUnit: Number,
+  gstRate: Number,
+  vehicles: [String],
+  months: [mongoose.Schema.Types.Mixed],
+  updatedAt: { type: Date, default: Date.now }
+});
+const Contract = mongoose.model('Contract', ContractSchema);
+
+app.get('/api/contracts', async (req, res) => {
+  try {
+    const docs = await Contract.find({}, '-_id -__v').sort({ updatedAt: -1 }).lean();
+    res.json(docs);
+  } catch (err) {
+    console.error('Contracts GET error:', err);
+    res.status(500).json({ error: 'Failed to fetch contracts' });
+  }
+});
+
+app.put('/api/contracts/sync', requireAuth, async (req, res) => {
+  try {
+    const { contracts } = req.body || {};
+    if (!Array.isArray(contracts)) return res.status(400).json({ error: 'contracts array required' });
+    const ids = contracts.map(c => c.id).filter(Boolean);
+    if (contracts.length > 0) {
+      const ops = contracts.map(c => ({
+        updateOne: {
+          filter: { id: c.id },
+          update: { $set: { ...c, updatedAt: new Date() } },
+          upsert: true
+        }
+      }));
+      await Contract.bulkWrite(ops, { ordered: false });
+    }
+    await Contract.deleteMany({ id: { $nin: ids } });
+    res.json({ success: true, count: contracts.length });
+  } catch (err) {
+    console.error('Contracts sync error:', err);
+    res.status(500).json({ error: 'Failed to sync contracts' });
+  }
+});
+
+app.delete('/api/contracts/:id', requireAuth, async (req, res) => {
+  try {
+    const existing = await Contract.findOne({ id: req.params.id }, '-_id -__v').lean();
+    if (existing) {
+      await TrashItem.create({
+        collection: 'Contract',
+        recordId: req.params.id,
+        label: existing.name || req.params.id,
+        data: existing,
+        deletedBy: req.user?.username || 'admin'
+      }).catch(() => {});
+    }
+    await Contract.findOneAndDelete({ id: req.params.id });
+    res.json({ success: true });
+  } catch (err) {
+    console.error('Contract DELETE error:', err);
+    res.status(500).json({ error: 'Failed to delete contract' });
+  }
+});
+
+// ========== Tasks Cloud Storage ==========
+const TaskSchema = new mongoose.Schema({
+  id: { type: String, required: true, unique: true },
+  title: String,
+  note: String,
+  date: String,
+  time: String,
+  priority: String,
+  category: String,
+  recur: String,
+  subtasks: [mongoose.Schema.Types.Mixed],
+  reminders: [String],
+  completed: Boolean,
+  createdAt: String,
+  updatedAt: { type: Date, default: Date.now }
+});
+const TaskModel = mongoose.model('Task', TaskSchema);
+
+app.get('/api/tasks', async (req, res) => {
+  try {
+    const docs = await TaskModel.find({}, '-_id -__v').sort({ date: 1, time: 1 }).lean();
+    res.json(docs);
+  } catch (err) {
+    console.error('Tasks GET error:', err);
+    res.status(500).json({ error: 'Failed to fetch tasks' });
+  }
+});
+
+app.put('/api/tasks/sync', requireAuth, async (req, res) => {
+  try {
+    const { tasks } = req.body || {};
+    if (!Array.isArray(tasks)) return res.status(400).json({ error: 'tasks array required' });
+    const ids = tasks.map(t => t.id).filter(Boolean);
+    if (tasks.length > 0) {
+      const ops = tasks.map(t => ({
+        updateOne: {
+          filter: { id: t.id },
+          update: { $set: { ...t, updatedAt: new Date() } },
+          upsert: true
+        }
+      }));
+      await TaskModel.bulkWrite(ops, { ordered: false });
+    }
+    await TaskModel.deleteMany({ id: { $nin: ids } });
+    res.json({ success: true, count: tasks.length });
+  } catch (err) {
+    console.error('Tasks sync error:', err);
+    res.status(500).json({ error: 'Failed to sync tasks' });
+  }
+});
+
+// ========== Audit Logs & Recycle Bin (Trash) APIs ==========
+const RESTORABLE_MODELS = {
+  Category,
+  Unit,
+  Item,
+  FirmMaster,
+  InwardEntry: Inward,
+  OutwardEntry: Outward,
+  InventoryBalance,
+  Contract
+};
+
+app.get('/api/audit-logs', async (req, res) => {
+  try {
+    const limit = Math.min(Number(req.query.limit) || 100, 500);
+    const logs = await AuditLog.find({}, '-__v').sort({ timestamp: -1 }).limit(limit).lean();
+    res.json(logs);
+  } catch (err) {
+    console.error('Audit logs GET error:', err);
+    res.status(500).json({ error: 'Failed to fetch audit logs' });
+  }
+});
+
+app.get('/api/trash', async (req, res) => {
+  try {
+    const items = await TrashItem.find({}, '-__v').sort({ deletedAt: -1 }).limit(200).lean();
+    res.json(items);
+  } catch (err) {
+    console.error('Trash GET error:', err);
+    res.status(500).json({ error: 'Failed to fetch trash items' });
+  }
+});
+
+app.post('/api/trash/:id/restore', requireAuth, async (req, res) => {
+  try {
+    const trash = await TrashItem.findById(req.params.id);
+    if (!trash) return res.status(404).json({ error: 'Trash item not found' });
+    const TargetModel = RESTORABLE_MODELS[trash.collection];
+    if (!TargetModel) return res.status(400).json({ error: `Collection ${trash.collection} cannot be restored automatically` });
+    const filter = trash.collection === 'InventoryBalance'
+      ? { itemId: trash.data.itemId }
+      : { id: trash.data.id };
+    await TargetModel.findOneAndUpdate(filter, { $set: trash.data }, { upsert: true });
+    await TrashItem.findByIdAndDelete(req.params.id);
+    logAudit({
+      action: 'RESTORE',
+      collection: trash.collection,
+      recordId: trash.recordId,
+      user: req.user?.username || 'admin',
+      summary: `Restored ${trash.label || trash.recordId} from Recycle Bin`,
+      after: trash.data
+    });
+    res.json({ success: true });
+  } catch (err) {
+    console.error('Trash restore error:', err);
+    res.status(500).json({ error: 'Failed to restore item' });
+  }
+});
+
+app.delete('/api/trash/:id', requireAuth, async (req, res) => {
+  try {
+    await TrashItem.findByIdAndDelete(req.params.id);
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to permanently delete trash item' });
   }
 });
 

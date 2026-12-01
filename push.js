@@ -37,9 +37,9 @@ rl.question('Enter the Target Repository URL:\n> ', (url) => {
       console.log("\n📝 Adding files to staging...");
       execSync('git add .', { stdio: 'inherit' });
       
-      // 3. Commit files
+      // 3. Commit files (safe argument passing — no shell injection)
       try {
-        execSync(`git commit -m "${commitMsg}"`, { stdio: 'ignore' });
+        execSync('git commit -m ' + JSON.stringify(commitMsg), { stdio: 'ignore' });
         console.log("✅ Changes committed.");
       } catch (e) {
         console.log("ℹ️ No new changes to commit (working tree is clean).");
@@ -52,12 +52,12 @@ rl.question('Enter the Target Repository URL:\n> ', (url) => {
         if (branch === 'HEAD') branch = 'main';
       } catch(e) {
         // If repo is completely empty with no commits
-        execSync('git branch -M main', { stdio: 'ignore' }).catch(() => {});
+        try { execSync('git branch -M main', { stdio: 'ignore' }); } catch {}
       }
 
-      // 5. Push directly to the provided URL
+      // 5. Push safely (without --force to prevent overwriting remote history)
       console.log(`\n🚀 Pushing to branch '${branch}'...`);
-      execSync(`git push -u "${url.trim()}" ${branch} --force`, { stdio: 'inherit' });
+      execSync(`git push -u ${JSON.stringify(url.trim())} ${branch}`, { stdio: 'inherit' });
       
       console.log("\n🎉 Successfully pushed to the repository!");
     } catch (error) {

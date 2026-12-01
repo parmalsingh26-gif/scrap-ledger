@@ -76,15 +76,15 @@ export function EditInwardModal({
         quantity: Number(quantity),
         unitId: Number(unitId),
         date,
-        lotNumber: lotNumber || undefined,
-        machineType: machineType ? machineType as 'MG' | 'BG' : undefined,
-        coverType: coverType ? coverType as 'RC' | 'FC' : undefined,
-        rcCount: rcCount ? Number(rcCount) : undefined,
-        fcCount: fcCount ? Number(fcCount) : undefined,
-        weightPerNos: weightPerNos ? Number(weightPerNos) : undefined,
+        lotNumber: lotNumber.trim() ? lotNumber.trim() : null,
+        machineType: machineType ? machineType as 'MG' | 'BG' : null,
+        coverType: coverType ? coverType as 'RC' | 'FC' : null,
+        rcCount: rcCount ? Number(rcCount) : null,
+        fcCount: fcCount ? Number(fcCount) : null,
+        weightPerNos: weightPerNos ? Number(weightPerNos) : null,
         valueMode: valueMode as any,
-        rate: rate ? Number(rate) : undefined,
-        totalValue: totalValue || undefined,
+        rate: rate ? Number(rate) : null,
+        totalValue: totalValue || null,
       });
       onClose();
     } catch (err) {

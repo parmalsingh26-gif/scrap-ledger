@@ -3,10 +3,12 @@ import { createPortal } from 'react-dom';
 import { db, useLiveQuery, type OutwardEntry, type Item, type DeliverySlot } from '../db/db';
 import { CategoryBadge } from './CategoryBadge';
 
-const today = new Date().toISOString().split('T')[0];
+function getToday() {
+  return new Date().toISOString().split('T')[0];
+}
 
 function emptyDelivery(): DeliverySlot {
-  return { date: today, quantity: 0, isFinal: false };
+  return { date: getToday(), quantity: 0, isFinal: false };
 }
 
 function initDeliveries(entry: OutwardEntry): DeliverySlot[] {
@@ -37,6 +39,8 @@ export function EditOutwardModal({
   const [dateSold, setDateSold] = useState<string>(entry.dateSold);
   const [rcCount, setRcCount] = useState<string>(entry.rcCount ? String(entry.rcCount) : '');
   const [fcCount, setFcCount] = useState<string>(entry.fcCount ? String(entry.fcCount) : '');
+  const [rate, setRate] = useState<string>(entry.rate ? String(entry.rate) : '');
+  const [weightPerNos, setWeightPerNos] = useState<string>(entry.weightPerNos ? String(entry.weightPerNos) : '');
   const isCoverItem = item.name.toLowerCase().includes('cover');
 
   // ── Delivery Slots ────────────────────────────────────────────────────────
@@ -109,12 +113,14 @@ export function EditOutwardModal({
         lotNumber,
         hsnCode,
         firmName,
-        dateLotApplied: dateLotApplied || undefined,
+        dateLotApplied: dateLotApplied ? dateLotApplied : null,
         dateSold,
         dateDelivered,
         deliveries,
-        rcCount: rcCount ? Number(rcCount) : undefined,
-        fcCount: fcCount ? Number(fcCount) : undefined,
+        rate: rate ? Number(rate) : null,
+        weightPerNos: weightPerNos ? Number(weightPerNos) : null,
+        rcCount: rcCount ? Number(rcCount) : null,
+        fcCount: fcCount ? Number(fcCount) : null,
       });
       onClose();
     } catch (err) {
@@ -293,6 +299,38 @@ export function EditOutwardModal({
                   <span className="material-symbols-outlined text-[20px]">event_available</span>
                 </div>
               </div>
+
+              <div className="space-y-2 relative pt-2">
+                <input
+                  type="number" step="0.01" min="0"
+                  className="glass-input floating-input w-full rounded-xl py-3 pl-12 pr-4 font-data-mono text-on-surface focus:outline-none placeholder-transparent"
+                  value={rate} onChange={(e) => setRate(e.target.value)}
+                  placeholder="Rate" id="edit-out-rate"
+                />
+                <label htmlFor="edit-out-rate" className="floating-label absolute left-12 top-5 font-body-md text-body-md text-outline transition-all duration-200 pointer-events-none">
+                  Rate (₹/{selectedUnitName || 'unit'})
+                </label>
+                <div className="absolute left-4 top-5 pointer-events-none text-outline-variant">
+                  <span className="material-symbols-outlined text-[20px]">currency_rupee</span>
+                </div>
+              </div>
+
+              {selectedUnitName === 'Nos' && (
+                <div className="space-y-2 relative pt-2">
+                  <input
+                    type="number" step="0.001" min="0"
+                    className="glass-input floating-input w-full rounded-xl py-3 pl-12 pr-4 font-data-mono text-on-surface focus:outline-none placeholder-transparent"
+                    value={weightPerNos} onChange={(e) => setWeightPerNos(e.target.value)}
+                    placeholder="Weight per NOS" id="edit-out-wtnos"
+                  />
+                  <label htmlFor="edit-out-wtnos" className="floating-label absolute left-12 top-5 font-body-md text-body-md text-outline transition-all duration-200 pointer-events-none">
+                    Weight / 1 NOS (Kg)
+                  </label>
+                  <div className="absolute left-4 top-5 pointer-events-none text-outline-variant">
+                    <span className="material-symbols-outlined text-[20px]">scale</span>
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* ── Delivery Schedule ──────────────────────────────────────────── */}

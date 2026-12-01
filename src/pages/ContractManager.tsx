@@ -9,8 +9,68 @@ import {
   ResponsiveContainer, Legend, PieChart, Pie, Cell
 } from "recharts";
 import { jsPDF } from "jspdf";
-import "jspdf-autotable";
+import autoTable from "jspdf-autotable";
 import ExcelJS from "exceljs";
+import { db } from "../db/db";
+import { safeJsonParse } from "../lib/apiClient";
+import {
+  THEME,
+  fmtINR,
+  xlFill,
+  addExcelBanner,
+  addExcelKpiStrip,
+  styleExcelHeaderRow,
+  styleExcelDataRow,
+  styleExcelTotalRow,
+  configureExcelPrint,
+  downloadWorkbook,
+  drawPdfHeader,
+  drawPdfKpiCards,
+  stampPdfFooters,
+} from "../utils/exportTheme";
+
+const LS_CONTRACTS_KEY = "scrap_ledger_contracts_v1";
+
+function getSundaysInMonth(year: number, monthIdx: number): number[] {
+  const total = new Date(year, monthIdx + 1, 0).getDate();
+  const sundays: number[] = [];
+  for (let d = 1; d <= total; d++) {
+    if (new Date(year, monthIdx, d).getDay() === 0) sundays.push(d);
+  }
+  return sundays;
+}
+
+/** Recalculate and cascade previousRemaining forward across all equipment months */
+function cascadeEquipmentMonths(contract: any): any {
+  if (contract.type !== "equipment" || !Array.isArray(contract.months) || contract.months.length === 0) {
+    return contract;
+  }
+  const months = contract.months.map((m: any) => ({ ...m }));
+  for (let i = 1; i < months.length; i++) {
+    const prev = recalcEquipmentMonth(months[i - 1], contract.timeMode);
+    months[i].previousRemaining = prev.remaining;
+  }
+  return { ...contract, months };
+}
+
+/** Predict remaining months / exhaustion date based on average monthly usage */
+function getBurnRateForecast(contract: any): { avgPerMonth: number; estMonthsLeft: number | null; estExhaustDate: string | null } {
+  if (contract.type !== "equipment" || !contract.months?.length) {
+    return { avgPerMonth: 0, estMonthsLeft: null, estExhaustDate: null };
+  }
+  const activeMonths = contract.months
+    .map((m: any) => recalcEquipmentMonth(m, contract.timeMode).used)
+    .filter((u: number) => u > 0);
+  if (!activeMonths.length) return { avgPerMonth: 0, estMonthsLeft: null, estExhaustDate: null };
+  const avgPerMonth = +(activeMonths.reduce((a: number, b: number) => a + b, 0) / activeMonths.length).toFixed(2);
+  const lastRem = recalcEquipmentMonth(contract.months[contract.months.length - 1], contract.timeMode).remaining;
+  if (avgPerMonth <= 0 || lastRem <= 0) return { avgPerMonth, estMonthsLeft: 0, estExhaustDate: "Exhausted" };
+  const estMonthsLeft = +(lastRem / avgPerMonth).toFixed(1);
+  const d = new Date();
+  d.setDate(d.getDate() + Math.round(estMonthsLeft * 30));
+  const estExhaustDate = d.toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" });
+  return { avgPerMonth, estMonthsLeft, estExhaustDate };
+}
 
 
 /* =========================================================================
@@ -289,8 +349,8 @@ function ContractFormModal({ initial, onClose, onSave }: any) {
   const isEdit = !!initial;
   const [form, setForm] = useState(
     initial || {
-      type: "equipment", name: "", firm: "", loaNo: "", loaDate: "",
-      natureOfWork: "", unit: "Hrs", timeMode: "single", sanctionedQty: "",
+      type: "equipment", name: "", firm: "", loaNo: "", loaDate: "", expiryDate: "",
+      natureOfWork: "", unit: "Hrs", timeMode: "single", sanctionedQty: "", ratePerUnit: "", gstRate: 18,
     }
   );
   const set = (k: string, v: any) => setForm((f: any) => ({ ...f, [k]: v }));
@@ -329,23 +389,32 @@ function ContractFormModal({ initial, onClose, onSave }: any) {
             <Field label="Firm" value={form.firm} onChange={(v: string) => set("firm", v)} placeholder="AUTO LIFT" />
             <Field label="LOA No." value={form.loaNo} onChange={(v: string) => set("loaNo", v)} placeholder="GEMC-..." />
           </div>
-          <Field label="LOA Date" type="date" value={form.loaDate} onChange={(v: string) => set("loaDate", v)} />
+          <div className="grid grid-cols-2 gap-3">
+            <Field label="LOA Date" type="date" value={form.loaDate || ""} onChange={(v: string) => set("loaDate", v)} />
+            <Field label="Contract Expiry Date" type="date" value={form.expiryDate || ""} onChange={(v: string) => set("expiryDate", v)} />
+          </div>
           <Field label="Nature of Work" value={form.natureOfWork} onChange={(v: string) => set("natureOfWork", v)}
             placeholder="HIRING OF EARTH MOVING EQUIPMENT..." textarea />
 
           {form.type === "equipment" && (
-            <div className="grid grid-cols-3 gap-3">
-              <Field label="Unit" value={form.unit} onChange={(v: string) => set("unit", v)} placeholder="Hrs / Trips / MT" />
-              <div>
-                <label className="text-xs font-semibold text-gray-500">Time Entry Mode</label>
-                <select value={form.timeMode} onChange={(e) => set("timeMode", e.target.value)}
-                  className="w-full mt-1.5 rounded-lg border border-gray-200 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-200">
-                  <option value="single">Single Shift (In/Out)</option>
-                  <option value="split">Split Shift (B/N + A/N)</option>
-                </select>
+            <>
+              <div className="grid grid-cols-3 gap-3">
+                <Field label="Unit" value={form.unit} onChange={(v: string) => set("unit", v)} placeholder="Hrs / Trips / MT" />
+                <div>
+                  <label className="text-xs font-semibold text-gray-500">Time Entry Mode</label>
+                  <select value={form.timeMode} onChange={(e) => set("timeMode", e.target.value)}
+                    className="w-full mt-1.5 rounded-lg border border-gray-200 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-200">
+                    <option value="single">Single Shift (In/Out)</option>
+                    <option value="split">Split Shift (B/N + A/N)</option>
+                  </select>
+                </div>
+                <Field label="Sanctioned Qty" type="number" value={form.sanctionedQty} onChange={(v: string) => set("sanctionedQty", v)} placeholder="864" />
               </div>
-              <Field label="Sanctioned Qty" type="number" value={form.sanctionedQty} onChange={(v: string) => set("sanctionedQty", v)} placeholder="864" />
-            </div>
+              <div className="grid grid-cols-2 gap-3">
+                <Field label="Rate per Unit (₹, optional for MB Bill)" type="number" value={form.ratePerUnit ?? ""} onChange={(v: string) => set("ratePerUnit", v)} placeholder="e.g. 950" />
+                <Field label="GST % (optional)" type="number" value={form.gstRate ?? 18} onChange={(v: string) => set("gstRate", v)} placeholder="18" />
+              </div>
+            </>
           )}
         </div>
 
@@ -392,9 +461,13 @@ function EquipmentDetail({ contract, update, notify }: any) {
 
   const { used, remaining } = recalcEquipmentMonth(month, contract.timeMode);
   const restMins = month.restMins ?? 0;
+  const forecast = getBurnRateForecast(contract);
+  const billBase = contract.ratePerUnit ? +(used * Number(contract.ratePerUnit)).toFixed(2) : null;
+  const billGst = billBase !== null ? +((billBase * (Number(contract.gstRate) || 0)) / 100).toFixed(2) : null;
+  const billTotal = billBase !== null && billGst !== null ? +(billBase + billGst).toFixed(2) : null;
 
   const setRestMins = (v: number) => {
-    update((c: any) => ({
+    update((c: any) => cascadeEquipmentMonths({
       ...c,
       months: c.months.map((m: any, i: number) => i === idx ? { ...m, restMins: v } : m),
     }));
@@ -413,7 +486,7 @@ function EquipmentDetail({ contract, update, notify }: any) {
     const hrs = entryHours(draft, contract.timeMode);
     if (hrs <= 0) { notify("Time galat hai — out time in time ke baad hona chahiye", "error"); return; }
     const entry = { id: uid(), ...draft };
-    update((c: any) => ({
+    update((c: any) => cascadeEquipmentMonths({
       ...c,
       months: c.months.map((m: any, i: number) => (i === idx ? { ...m, entries: [...m.entries, entry] } : m)),
     }));
@@ -421,7 +494,7 @@ function EquipmentDetail({ contract, update, notify }: any) {
   };
 
   const removeEntry = (id: string) => {
-    update((c: any) => ({
+    update((c: any) => cascadeEquipmentMonths({
       ...c,
       months: c.months.map((m: any, i: number) => (i === idx ? { ...m, entries: m.entries.filter((e: any) => e.id !== id) } : m)),
     }));
@@ -451,66 +524,199 @@ function EquipmentDetail({ contract, update, notify }: any) {
   };
 
   const exportPDF = () => {
-    const doc = new jsPDF({ orientation: "portrait" });
-    doc.setFontSize(14);
-    doc.text(`Contract: ${contract.name}`, 14, 15);
-    doc.setFontSize(10);
-    doc.text(`Firm: ${contract.firm} | LOA: ${contract.loaNo || "-"}`, 14, 22);
-    doc.text(`Month: ${month.label}`, 14, 28);
-    doc.text(`Opening Balance: ${month.previousRemaining} ${contract.unit} | Used: ${used} ${contract.unit} | Remaining: ${remaining} ${contract.unit}`, 14, 34);
-    if (restMins > 0) doc.text(`Rest Deducted Per Entry: ${restMins} mins`, 14, 40);
+    const doc = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
+    const pw = doc.internal.pageSize.getWidth();
+    const isSplit = contract.timeMode === "split";
 
-    const head = contract.timeMode === "split" 
-      ? [["Date", "Vehicle", "B/N In", "B/N Out", "A/N In", "A/N Out", "Hrs"]]
-      : [["Date", "Vehicle", "In Time", "Out Time", "Hrs"]];
-
-    const body = month.entries.map((e: any) => contract.timeMode === "split" 
-      ? [e.date, e.vehicle, e.inTime, e.outTime, e.inTime2, e.outTime2, entryNetHours(e, contract.timeMode, restMins)]
-      : [e.date, e.vehicle, e.inTime, e.outTime, entryNetHours(e, contract.timeMode, restMins)]
+    let y = drawPdfHeader(
+      doc,
+      contract.name.toUpperCase(),
+      `Firm: ${contract.firm}  •  LOA: ${contract.loaNo || "—"}  •  Period: ${month.label}`,
+      "EQUIPMENT LOG"
     );
 
-    (doc as any).autoTable({
-      startY: restMins > 0 ? 45 : 39,
+    y = drawPdfKpiCards(doc, y, [
+      { label: "Opening Balance", value: `${month.previousRemaining} ${contract.unit}`, sub: contract.sanctionedQty ? `Sanctioned: ${contract.sanctionedQty} ${contract.unit}` : undefined, accent: THEME.pdf.blue },
+      { label: "Used This Month", value: `${used} ${contract.unit}`, sub: restMins > 0 ? `Rest ${restMins}m/entry deducted` : `${month.entries.length} log entries`, accent: THEME.pdf.amber },
+      { label: "Remaining Balance", value: `${remaining} ${contract.unit}`, sub: remaining < 0 ? "Over-utilized!" : "Carried forward", accent: remaining < 0 ? THEME.pdf.rose : THEME.pdf.emerald },
+      { label: "Forecast", value: forecast.estMonthsLeft !== null ? `~${forecast.estMonthsLeft} mo` : "—", sub: forecast.estExhaustDate ? `Est: ${forecast.estExhaustDate}` : "Usage forecast", accent: THEME.pdf.indigo },
+    ]);
+
+    const head = isSplit
+      ? [["#", "Date", "Vehicle", "B/N In", "B/N Out", "A/N In", "A/N Out", `Net ${contract.unit}`]]
+      : [["#", "Date", "Vehicle", "In Time", "Out Time", `Net ${contract.unit}`]];
+
+    const body = month.entries.map((e: any, i: number) =>
+      isSplit
+        ? [String(i + 1), e.date || "—", e.vehicle || "—", e.inTime || "—", e.outTime || "—", e.inTime2 || "—", e.outTime2 || "—", Number(entryNetHours(e, contract.timeMode, restMins)).toFixed(2)]
+        : [String(i + 1), e.date || "—", e.vehicle || "—", e.inTime || "—", e.outTime || "—", Number(entryNetHours(e, contract.timeMode, restMins)).toFixed(2)]
+    );
+
+    const foot = isSplit
+      ? [["", "TOTAL USED", `${month.entries.length} entries`, "", "", "", "", `${used} ${contract.unit}`]]
+      : [["", "TOTAL USED", `${month.entries.length} entries`, "", "", `${used} ${contract.unit}`]];
+
+    autoTable(doc, {
+      startY: y,
+      margin: { left: 12, right: 12, bottom: 16 },
       head,
       body,
-      theme: 'grid',
-      styles: { fontSize: 9 },
-      headStyles: { fillColor: [18, 33, 61] }
+      foot,
+      styles: { fontSize: 8.5, cellPadding: 2.5, lineColor: THEME.pdf.slate200, lineWidth: 0.2, valign: "middle" },
+      headStyles: { fillColor: THEME.pdf.navy, textColor: THEME.pdf.white, fontStyle: "bold", halign: "center" },
+      footStyles: { fillColor: THEME.pdf.totalBg, textColor: THEME.pdf.navy, fontStyle: "bold", halign: "right" },
+      alternateRowStyles: { fillColor: THEME.pdf.zebra },
+      columnStyles: isSplit
+        ? { 0: { halign: "center", cellWidth: 10 }, 1: { halign: "center" }, 2: { fontStyle: "bold" }, 3: { halign: "center" }, 4: { halign: "center" }, 5: { halign: "center" }, 6: { halign: "center" }, 7: { halign: "right", fontStyle: "bold" } }
+        : { 0: { halign: "center", cellWidth: 12 }, 1: { halign: "center" }, 2: { fontStyle: "bold" }, 3: { halign: "center" }, 4: { halign: "center" }, 5: { halign: "right", fontStyle: "bold" } },
     });
 
-    doc.save(`${contract.name.replace(/[^a-z0-9]/gi, '_')}-${month.label}.pdf`);
+    let fy = ((doc as any).lastAutoTable?.finalY || 120) + 8;
+
+    // Executive MB / Bill Summary Box
+    if (billBase !== null && billTotal !== null) {
+      if (fy > doc.internal.pageSize.getHeight() - 52) {
+        doc.addPage();
+        fy = 16;
+      }
+      doc.setFillColor(...THEME.pdf.emeraldBg);
+      doc.setDrawColor(...THEME.pdf.emerald);
+      doc.setLineWidth(0.4);
+      doc.roundedRect(12, fy, pw - 24, 24, 2, 2, "FD");
+
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(9);
+      doc.setTextColor(...THEME.pdf.emerald);
+      doc.text(`MONTHLY BILL / MEASUREMENT BOOK (MB) ESTIMATE — ${month.label.toUpperCase()}`, 16, fy + 6.5);
+
+      doc.setFont("helvetica", "normal");
+      doc.setFontSize(8.5);
+      doc.setTextColor(...THEME.pdf.slate900);
+      doc.text(`Rate: ${fmtINR(contract.ratePerUnit)} / ${contract.unit}   •   Billed Qty: ${used} ${contract.unit}`, 16, fy + 13);
+      doc.text(`Base Amount: ${fmtINR(billBase)}   |   GST (${contract.gstRate || 0}%): ${fmtINR(billGst || 0)}`, 16, fy + 19);
+
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(12);
+      doc.setTextColor(...THEME.pdf.navy);
+      doc.text(`NET PAYABLE: ${fmtINR(billTotal)}`, pw - 16, fy + 16, { align: "right" });
+      fy += 32;
+    }
+
+    // Official Signature Block
+    if (fy > doc.internal.pageSize.getHeight() - 32) {
+      doc.addPage();
+      fy = 20;
+    }
+    fy += 10;
+    const sigW = (pw - 24) / 3;
+    ["Contractor Representative", "SSE / Supervisor (BVP)", "Verifying Officer"].forEach((label, i) => {
+      const sx = 12 + i * sigW;
+      doc.setDrawColor(...THEME.pdf.slate400);
+      doc.setLineWidth(0.3);
+      doc.line(sx + 6, fy, sx + sigW - 6, fy);
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(7.5);
+      doc.setTextColor(...THEME.pdf.slate600);
+      doc.text(label, sx + sigW / 2, fy + 4.5, { align: "center" });
+    });
+
+    stampPdfFooters(doc, `Contract Log: ${contract.name} (${month.label}) • Bhavnagar Workshop`);
+    doc.save(`${contract.name.replace(/[^a-z0-9]/gi, "_")}_${month.label.replace(/\s+/g, "_")}.pdf`);
   };
 
   const exportExcel = async () => {
     const workbook = new ExcelJS.Workbook();
-    const sheet = workbook.addWorksheet(month.label);
-
-    sheet.addRow([`Contract: ${contract.name}`]);
-    sheet.addRow([`Firm: ${contract.firm}`, `LOA: ${contract.loaNo || "-"}`]);
-    sheet.addRow([`Month: ${month.label}`]);
-    sheet.addRow([`Opening Balance: ${month.previousRemaining}`, `Used: ${used}`, `Remaining: ${remaining}`]);
-    if (restMins > 0) sheet.addRow([`Rest Deducted Per Entry: ${restMins} mins`]);
-    sheet.addRow([]);
-
-    const head = contract.timeMode === "split" 
-      ? ["Date", "Vehicle", "B/N In", "B/N Out", "A/N In", "A/N Out", "Hrs"]
-      : ["Date", "Vehicle", "In Time", "Out Time", "Hrs"];
-    sheet.addRow(head);
-    
-    month.entries.forEach((e: any) => {
-      sheet.addRow(contract.timeMode === "split" 
-        ? [e.date, e.vehicle, e.inTime, e.outTime, e.inTime2, e.outTime2, entryNetHours(e, contract.timeMode, restMins)]
-        : [e.date, e.vehicle, e.inTime, e.outTime, entryNetHours(e, contract.timeMode, restMins)]);
+    const isSplit = contract.timeMode === "split";
+    const cols = isSplit ? 8 : 6;
+    const sheet = workbook.addWorksheet(month.label.slice(0, 31), {
+      views: [{ state: "frozen", ySplit: 7 }],
     });
 
-    const buffer = await workbook.xlsx.writeBuffer();
-    const blob = new Blob([buffer], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `${contract.name.replace(/[^a-z0-9]/gi, '_')}-${month.label}.xlsx`;
-    a.click();
-    URL.revokeObjectURL(url);
+    let r = addExcelBanner(
+      sheet,
+      `${contract.name.toUpperCase()} — ${month.label.toUpperCase()}`,
+      `Firm: ${contract.firm}  •  LOA: ${contract.loaNo || "—"}${restMins > 0 ? `  •  Rest Deducted: ${restMins} mins/entry` : ""}`,
+      cols
+    );
+
+    r = addExcelKpiStrip(sheet, r + 1, [
+      { label: "Opening Balance", value: `${month.previousRemaining} ${contract.unit}`, colorArgb: THEME.xl.blue, bgArgb: THEME.xl.zebra },
+      { label: "Used This Month", value: `${used} ${contract.unit}`, colorArgb: THEME.xl.amber, bgArgb: THEME.xl.amberSoft },
+      { label: "Remaining", value: `${remaining} ${contract.unit}`, colorArgb: remaining < 0 ? THEME.xl.rose : THEME.xl.emerald, bgArgb: remaining < 0 ? THEME.xl.roseSoft : THEME.xl.emeraldSoft },
+      { label: "Sanctioned Qty", value: `${contract.sanctionedQty || 0} ${contract.unit}`, colorArgb: THEME.xl.navy, bgArgb: THEME.xl.totalBg },
+    ]);
+
+    const hdrIdx = r;
+    const hdrRow = sheet.getRow(hdrIdx);
+    hdrRow.values = isSplit
+      ? ["Sr", "Date", "Vehicle", "B/N In", "B/N Out", "A/N In", "A/N Out", `Net ${contract.unit}`]
+      : ["Sr", "Date", "Vehicle", "In Time", "Out Time", `Net ${contract.unit}`];
+    styleExcelHeaderRow(hdrRow, THEME.xl.navy, cols);
+
+    const firstR = hdrIdx + 1;
+    month.entries.forEach((e: any, i: number) => {
+      const row = sheet.getRow(firstR + i);
+      const net = Number(entryNetHours(e, contract.timeMode, restMins)) || 0;
+      row.values = isSplit
+        ? [i + 1, e.date || "", e.vehicle || "", e.inTime || "", e.outTime || "", e.inTime2 || "", e.outTime2 || "", net]
+        : [i + 1, e.date || "", e.vehicle || "", e.inTime || "", e.outTime || "", net];
+      styleExcelDataRow(row, i, cols, {
+        centerCols: isSplit ? [1, 2, 4, 5, 6, 7] : [1, 2, 4, 5],
+        rightCols: [cols],
+        boldCols: [3, cols],
+      });
+      row.getCell(cols).numFmt = "0.00";
+    });
+
+    const lastR = firstR + Math.max(month.entries.length - 1, 0);
+    const totIdx = firstR + month.entries.length;
+    const totRow = sheet.getRow(totIdx);
+    const hrsColLetter = isSplit ? "H" : "F";
+    totRow.values = isSplit
+      ? ["TOTAL", `${month.entries.length} entries`, "", "", "", "", "", month.entries.length > 0 ? { formula: `SUM(${hrsColLetter}${firstR}:${hrsColLetter}${lastR})` } : 0]
+      : ["TOTAL", `${month.entries.length} entries`, "", "", "", month.entries.length > 0 ? { formula: `SUM(${hrsColLetter}${firstR}:${hrsColLetter}${lastR})` } : 0];
+    styleExcelTotalRow(totRow, cols, [cols]);
+    totRow.getCell(cols).numFmt = "0.00";
+
+    // Optional MB / Bill Summary block
+    if (billBase !== null && billTotal !== null) {
+      let br = totIdx + 2;
+      sheet.mergeCells(br, 1, br, 4);
+      const bHead = sheet.getCell(br, 1);
+      bHead.value = `MONTHLY BILL / MB SUMMARY (${month.label.toUpperCase()})`;
+      bHead.font = { name: "Calibri", size: 10.5, bold: true, color: { argb: THEME.xl.white } };
+      bHead.fill = xlFill(THEME.xl.emerald);
+      bHead.alignment = { vertical: "middle", horizontal: "left", indent: 1 };
+      sheet.getRow(br).height = 23;
+      br++;
+
+      const billRows: [string, string | number | ExcelJS.CellFormulaValue, string?][] = [
+        [`Rate per ${contract.unit}`, Number(contract.ratePerUnit) || 0, "₹#,##0.00"],
+        [`Total Used (${contract.unit})`, { formula: `${hrsColLetter}${totIdx}` }, "0.00"],
+        ["Base Amount (₹)", { formula: `B${br}*B${br + 1}` }, "₹#,##0.00"],
+        [`GST (${contract.gstRate || 0}%)`, { formula: `B${br + 2}*${(Number(contract.gstRate) || 0) / 100}` }, "₹#,##0.00"],
+        ["NET PAYABLE TOTAL (₹)", { formula: `B${br + 2}+B${br + 3}` }, "₹#,##0.00"],
+      ];
+      billRows.forEach(([lbl, val, fmt], bi) => {
+        const row = sheet.getRow(br + bi);
+        row.values = [lbl, val, "", ""];
+        sheet.mergeCells(br + bi, 2, br + bi, 4);
+        if (bi === billRows.length - 1) {
+          styleExcelTotalRow(row, 4, [2]);
+        } else {
+          styleExcelDataRow(row, bi, 4, { rightCols: [2], boldCols: [1, 2] });
+        }
+        if (fmt) row.getCell(2).numFmt = fmt;
+      });
+    }
+
+    sheet.autoFilter = { from: { row: hdrIdx, column: 1 }, to: { row: lastR, column: cols } };
+    sheet.columns = isSplit
+      ? [{ width: 7 }, { width: 14 }, { width: 22 }, { width: 12 }, { width: 12 }, { width: 12 }, { width: 12 }, { width: 14 }]
+      : [{ width: 7 }, { width: 15 }, { width: 26 }, { width: 14 }, { width: 14 }, { width: 15 }];
+    configureExcelPrint(sheet, "portrait", hdrIdx);
+
+    await downloadWorkbook(workbook, `${contract.name.replace(/[^a-z0-9]/gi, "_")}_${month.label.replace(/\s+/g, "_")}.xlsx`);
   };
 
 
@@ -530,13 +736,32 @@ function EquipmentDetail({ contract, update, notify }: any) {
         </div>
       </div>
 
-      <div className="grid grid-cols-3 gap-3 mb-5">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 mb-5">
         <StatCard icon={<Gauge size={16} />} label="Opening Balance" value={`${month.previousRemaining} ${contract.unit}`} tone="blue" />
         <StatCard icon={<Clock size={16} />} label="Used This Month" value={`${used} ${contract.unit}`} tone="amber"
           sub={restMins > 0 ? `(Rest ${restMins} min/day already deducted)` : undefined} />
         <StatCard icon={<TrendingDown size={16} />} label="Remaining" value={`${remaining} ${contract.unit}`}
           tone={remaining < 0 ? "rose" : "emerald"} sub={contract.sanctionedQty ? `of ${contract.sanctionedQty} sanctioned` : undefined} />
+        <StatCard icon={<AlertTriangle size={16} />} label="Burn-Rate Forecast"
+          value={forecast.estMonthsLeft !== null ? `~${forecast.estMonthsLeft} mo` : "—"}
+          tone={forecast.estMonthsLeft !== null && forecast.estMonthsLeft <= 2 ? "rose" : "indigo"}
+          sub={forecast.avgPerMonth > 0 ? `Avg ${forecast.avgPerMonth} ${contract.unit}/mo · Est. ${forecast.estExhaustDate}` : "Add entries to forecast"} />
       </div>
+
+      {billTotal !== null && (
+        <div className="flex flex-wrap items-center justify-between gap-3 bg-emerald-50 border border-emerald-200 rounded-xl px-4 py-2.5 mb-4 text-sm">
+          <div className="text-emerald-800 font-semibold">
+            💰 Monthly Bill / MB Estimate ({used} {contract.unit} × ₹{contract.ratePerUnit})
+          </div>
+          <div className="flex flex-wrap items-center gap-4 text-xs text-emerald-700">
+            <span>Base: <b>₹{billBase?.toLocaleString('en-IN')}</b></span>
+            <span>GST ({contract.gstRate || 0}%): <b>₹{billGst?.toLocaleString('en-IN')}</b></span>
+            <span className="text-sm font-bold text-emerald-900 bg-white px-2.5 py-1 rounded-lg border border-emerald-300">
+              Total: ₹{billTotal.toLocaleString('en-IN')}
+            </span>
+          </div>
+        </div>
+      )}
 
       {/* Rest time input */}
       <div className="flex items-center gap-3 bg-amber-50 border border-amber-200 rounded-xl px-4 py-2.5 mb-4">
@@ -717,14 +942,17 @@ function ManpowerDetail({ contract, update, notify }: any) {
         <Users className="mx-auto text-gray-300 mb-3" size={28} />
         <p className="text-sm text-gray-500 mb-4">Is contract mein abhi koi month nahi hai.</p>
         <button
-          onClick={() => update((c: any) => ({
-            ...c, months: [{
-              id: uid(), label: `${MONTH_NAMES[new Date().getMonth()]} ${new Date().getFullYear()}`,
-              year: new Date().getFullYear(), monthIdx: new Date().getMonth(),
-              totalDays: daysInMonth(new Date().getFullYear(), new Date().getMonth()),
-              sundays: [], holidays: [], workers: [],
-            }],
-          }))}
+          onClick={() => {
+            const y = new Date().getFullYear(), mi = new Date().getMonth();
+            update((c: any) => ({
+              ...c, months: [{
+                id: uid(), label: `${MONTH_NAMES[mi]} ${y}`,
+                year: y, monthIdx: mi,
+                totalDays: daysInMonth(y, mi),
+                sundays: getSundaysInMonth(y, mi), holidays: [], workers: [],
+              }],
+            }));
+          }}
           className="px-4 py-2 bg-indigo-600 text-white text-sm font-semibold rounded-lg hover:bg-indigo-700">
           Start First Month
         </button>
@@ -776,7 +1004,7 @@ function ManpowerDetail({ contract, update, notify }: any) {
     if (monthIdx > 11) { monthIdx = 0; year += 1; }
     const newMonth = {
       id: uid(), label: `${MONTH_NAMES[monthIdx]} ${year}`, year, monthIdx,
-      totalDays: daysInMonth(year, monthIdx), sundays: [], holidays: [],
+      totalDays: daysInMonth(year, monthIdx), sundays: getSundaysInMonth(year, monthIdx), holidays: [],
       workers: last ? last.workers.map((w: any) => ({ id: uid(), srNo: w.srNo, name: w.name, attendance: {} })) : [],
     };
     update((c: any) => ({ ...c, months: [...c.months, newMonth] }));
@@ -788,6 +1016,237 @@ function ManpowerDetail({ contract, update, notify }: any) {
     { name: "Present", value: totalPresent, color: "#10b981" },
     { name: "Absent", value: totalAbsent, color: "#f43f5e" },
   ];
+
+  const daysArr = Array.from({ length: month.totalDays }, (_, i) => i + 1);
+
+  const getDayCode = (w: any, d: number): string => {
+    if (month.sundays?.includes(d)) return "S";
+    if (month.holidays?.includes(d)) return "H";
+    const v = String(w.attendance?.[d] || "").toUpperCase();
+    if (v === "SUNDAY") return "S";
+    if (v === "HOLIDAY") return "H";
+    return v;
+  };
+
+  const exportManpowerPDF = () => {
+    const doc = new jsPDF({ orientation: "landscape", unit: "mm", format: "a4" });
+    const pw = doc.internal.pageSize.getWidth();
+
+    let y = drawPdfHeader(
+      doc,
+      `${contract.name.toUpperCase()} — ATTENDANCE REGISTER`,
+      `Firm: ${contract.firm}  •  LOA: ${contract.loaNo || "—"}  •  Period: ${month.label}`,
+      "MANPOWER ROLL"
+    );
+
+    y = drawPdfKpiCards(doc, y, [
+      { label: "Total Workers", value: String(month.workers.length), sub: `${month.totalDays} days in ${month.label}`, accent: THEME.pdf.indigo },
+      { label: "Total Present", value: `${totalPresent} man-days`, sub: "Verified attendance", accent: THEME.pdf.emerald },
+      { label: "Total Absent", value: `${totalAbsent} man-days`, sub: "Leave / Absent", accent: THEME.pdf.rose },
+      { label: "Attendance Rate", value: `${attendancePct}%`, sub: "Present / (P + A)", accent: THEME.pdf.blue },
+    ]);
+
+    const head = [["#", "Worker Name", ...daysArr.map(String), "P", "A", "%"]];
+    const body = month.workers.map((w: any) => {
+      let pCnt = 0;
+      let aCnt = 0;
+      const cells = daysArr.map((d) => {
+        const code = getDayCode(w, d);
+        if (code === "P") pCnt++;
+        else if (code === "A") aCnt++;
+        return code || "";
+      });
+      const pct = pCnt + aCnt > 0 ? `${Math.round((pCnt / (pCnt + aCnt)) * 100)}%` : "—";
+      return [String(w.srNo), w.name, ...cells, String(pCnt), String(aCnt), pct];
+    });
+
+    const foot = [[
+      "",
+      "DAILY PRESENT TOTAL",
+      ...daysArr.map((d) => String(perDay[d] || 0)),
+      String(totalPresent),
+      String(totalAbsent),
+      `${attendancePct}%`,
+    ]];
+
+    const dayW = (pw - 24 - 7 - 36 - 9 - 9 - 11) / month.totalDays;
+    const colStyles: Record<number, any> = {
+      0: { halign: "center", cellWidth: 7 },
+      1: { halign: "left", fontStyle: "bold", cellWidth: 36 },
+      [month.totalDays + 2]: { halign: "center", fontStyle: "bold", cellWidth: 9, textColor: THEME.pdf.emerald },
+      [month.totalDays + 3]: { halign: "center", fontStyle: "bold", cellWidth: 9, textColor: THEME.pdf.rose },
+      [month.totalDays + 4]: { halign: "center", fontStyle: "bold", cellWidth: 11, textColor: THEME.pdf.navy },
+    };
+    daysArr.forEach((_, i) => {
+      colStyles[i + 2] = { halign: "center", cellWidth: dayW };
+    });
+
+    autoTable(doc, {
+      startY: y,
+      margin: { left: 12, right: 12, bottom: 18 },
+      head,
+      body,
+      foot,
+      styles: { fontSize: 6.5, cellPadding: 1.2, lineColor: THEME.pdf.slate200, lineWidth: 0.15, valign: "middle" },
+      headStyles: { fillColor: THEME.pdf.navy, textColor: THEME.pdf.white, fontStyle: "bold", halign: "center", fontSize: 6.5 },
+      footStyles: { fillColor: THEME.pdf.totalBg, textColor: THEME.pdf.navy, fontStyle: "bold", halign: "center", fontSize: 6.8 },
+      alternateRowStyles: { fillColor: THEME.pdf.zebra },
+      columnStyles: colStyles,
+      didParseCell: (hookData) => {
+        if (hookData.section === "body" && hookData.column.index >= 2 && hookData.column.index < 2 + month.totalDays) {
+          const val = String(hookData.cell.raw || "");
+          if (val === "P") {
+            hookData.cell.styles.fillColor = THEME.pdf.emeraldBg;
+            hookData.cell.styles.textColor = THEME.pdf.emerald;
+            hookData.cell.styles.fontStyle = "bold";
+          } else if (val === "A") {
+            hookData.cell.styles.fillColor = THEME.pdf.roseBg;
+            hookData.cell.styles.textColor = THEME.pdf.rose;
+            hookData.cell.styles.fontStyle = "bold";
+          } else if (val === "S") {
+            hookData.cell.styles.fillColor = THEME.pdf.amberBg;
+            hookData.cell.styles.textColor = THEME.pdf.amber;
+          } else if (val === "H") {
+            hookData.cell.styles.fillColor = THEME.pdf.totalBg;
+            hookData.cell.styles.textColor = THEME.pdf.indigo;
+          }
+        }
+      },
+    });
+
+    let fy = ((doc as any).lastAutoTable?.finalY || 140) + 14;
+    if (fy > doc.internal.pageSize.getHeight() - 22) {
+      doc.addPage();
+      fy = 24;
+    }
+    const sigW = (pw - 24) / 3;
+    ["Contractor Supervisor", "SSE / In-Charge (BVP)", "Controlling Officer"].forEach((label, i) => {
+      const sx = 12 + i * sigW;
+      doc.setDrawColor(...THEME.pdf.slate400);
+      doc.setLineWidth(0.3);
+      doc.line(sx + 14, fy, sx + sigW - 14, fy);
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(7.5);
+      doc.setTextColor(...THEME.pdf.slate600);
+      doc.text(label, sx + sigW / 2, fy + 4.5, { align: "center" });
+    });
+
+    stampPdfFooters(doc, `Manpower Register: ${contract.name} (${month.label}) • Bhavnagar Workshop`);
+    doc.save(`${contract.name.replace(/[^a-z0-9]/gi, "_")}_Attendance_${month.label.replace(/\s+/g, "_")}.pdf`);
+  };
+
+  const exportManpowerExcel = async () => {
+    const wb = new ExcelJS.Workbook();
+    const totalCols = month.totalDays + 5;
+    const ws = wb.addWorksheet(month.label.slice(0, 31), {
+      views: [{ state: "frozen", xSplit: 2, ySplit: 7 }],
+    });
+
+    let r = addExcelBanner(
+      ws,
+      `${contract.name.toUpperCase()} — ATTENDANCE REGISTER (${month.label.toUpperCase()})`,
+      `Firm: ${contract.firm}  •  LOA: ${contract.loaNo || "—"}  •  Legend: P=Present, A=Absent, S=Sunday, H=Holiday`,
+      totalCols,
+      THEME.xl.indigo
+    );
+
+    r = addExcelKpiStrip(ws, r + 1, [
+      { label: "Workers", value: month.workers.length, colorArgb: THEME.xl.indigo, bgArgb: THEME.xl.totalBg },
+      { label: "Total Present", value: totalPresent, colorArgb: THEME.xl.emerald, bgArgb: THEME.xl.emeraldSoft },
+      { label: "Total Absent", value: totalAbsent, colorArgb: THEME.xl.rose, bgArgb: THEME.xl.roseSoft },
+      { label: "Attendance %", value: `${attendancePct}%`, colorArgb: THEME.xl.blue, bgArgb: THEME.xl.zebra },
+    ]);
+
+    const hdrIdx = r;
+    const hdrRow = ws.getRow(hdrIdx);
+    hdrRow.values = ["Sr", "Worker Name", ...daysArr, "P", "A", "Att %"];
+    styleExcelHeaderRow(hdrRow, THEME.xl.navy, totalCols);
+
+    const colLetter = (colNum: number): string => {
+      let s = "";
+      let n = colNum;
+      while (n > 0) {
+        const mod = (n - 1) % 26;
+        s = String.fromCharCode(65 + mod) + s;
+        n = Math.floor((n - mod) / 26);
+      }
+      return s;
+    };
+
+    const firstDayCol = colLetter(3);
+    const lastDayCol = colLetter(2 + month.totalDays);
+    const pCol = colLetter(3 + month.totalDays);
+    const aCol = colLetter(4 + month.totalDays);
+    const firstR = hdrIdx + 1;
+
+    month.workers.forEach((w: any, wi: number) => {
+      const rIdx = firstR + wi;
+      const row = ws.getRow(rIdx);
+      const dayVals = daysArr.map((d) => getDayCode(w, d));
+      row.values = [
+        w.srNo,
+        w.name,
+        ...dayVals,
+        { formula: `COUNTIF(${firstDayCol}${rIdx}:${lastDayCol}${rIdx},"P")` },
+        { formula: `COUNTIF(${firstDayCol}${rIdx}:${lastDayCol}${rIdx},"A")` },
+        { formula: `IF((${pCol}${rIdx}+${aCol}${rIdx})>0, ${pCol}${rIdx}/(${pCol}${rIdx}+${aCol}${rIdx}), 0)` },
+      ];
+      styleExcelDataRow(row, wi, totalCols, {
+        centerCols: [1, ...daysArr.map((_, i) => i + 3), 3 + month.totalDays, 4 + month.totalDays, 5 + month.totalDays],
+        boldCols: [2, 3 + month.totalDays, 4 + month.totalDays, 5 + month.totalDays],
+      });
+      dayVals.forEach((code, di) => {
+        const cell = row.getCell(3 + di);
+        if (code === "P") {
+          cell.fill = xlFill(THEME.xl.emeraldSoft);
+          cell.font = { name: "Calibri", size: 9.5, bold: true, color: { argb: THEME.xl.emerald } };
+        } else if (code === "A") {
+          cell.fill = xlFill(THEME.xl.roseSoft);
+          cell.font = { name: "Calibri", size: 9.5, bold: true, color: { argb: THEME.xl.rose } };
+        } else if (code === "S") {
+          cell.fill = xlFill(THEME.xl.amberSoft);
+          cell.font = { name: "Calibri", size: 9, bold: true, color: { argb: THEME.xl.amber } };
+        } else if (code === "H") {
+          cell.fill = xlFill(THEME.xl.totalBg);
+          cell.font = { name: "Calibri", size: 9, bold: true, color: { argb: THEME.xl.indigo } };
+        }
+      });
+      row.getCell(3 + month.totalDays).font = { name: "Calibri", size: 10, bold: true, color: { argb: THEME.xl.emerald } };
+      row.getCell(4 + month.totalDays).font = { name: "Calibri", size: 10, bold: true, color: { argb: THEME.xl.rose } };
+      row.getCell(5 + month.totalDays).numFmt = "0%";
+    });
+
+    if (month.workers.length > 0) {
+      const lastR = firstR + month.workers.length - 1;
+      const totIdx = lastR + 1;
+      const totRow = ws.getRow(totIdx);
+      totRow.values = [
+        "",
+        "DAILY PRESENT TOTAL",
+        ...daysArr.map((_, di) => {
+          const cl = colLetter(3 + di);
+          return { formula: `COUNTIF(${cl}${firstR}:${cl}${lastR},"P")` };
+        }),
+        { formula: `SUM(${pCol}${firstR}:${pCol}${lastR})` },
+        { formula: `SUM(${aCol}${firstR}:${aCol}${lastR})` },
+        { formula: `IF((${pCol}${totIdx}+${aCol}${totIdx})>0, ${pCol}${totIdx}/(${pCol}${totIdx}+${aCol}${totIdx}), 0)` },
+      ];
+      styleExcelTotalRow(totRow, totalCols);
+      totRow.getCell(5 + month.totalDays).numFmt = "0%";
+    }
+
+    ws.columns = [
+      { width: 6 },
+      { width: 24 },
+      ...daysArr.map(() => ({ width: 4.5 })),
+      { width: 7 },
+      { width: 7 },
+      { width: 8.5 },
+    ];
+    configureExcelPrint(ws, "landscape", hdrIdx);
+
+    await downloadWorkbook(wb, `${contract.name.replace(/[^a-z0-9]/gi, "_")}_Attendance_${month.label.replace(/\s+/g, "_")}.xlsx`);
+  };
 
   return (
     <div>
@@ -840,9 +1299,17 @@ function ManpowerDetail({ contract, update, notify }: any) {
       </div>
 
       <div className="bg-white rounded-2xl border border-gray-100 shadow-sm overflow-hidden">
-        <div className="flex items-center justify-between px-5 py-4 border-b border-gray-100">
+        <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-4 border-b border-gray-100">
           <div className="text-sm font-semibold text-gray-700">Attendance Register — {month.label}</div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <button onClick={exportManpowerPDF} disabled={month.workers.length === 0}
+              className="text-xs px-2.5 py-1.5 rounded-lg bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 font-semibold flex items-center gap-1 disabled:opacity-40">
+              <Download size={12} /> PDF
+            </button>
+            <button onClick={exportManpowerExcel} disabled={month.workers.length === 0}
+              className="text-xs px-2.5 py-1.5 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 font-semibold flex items-center gap-1 disabled:opacity-40">
+              <Download size={12} /> Excel
+            </button>
             <input value={newWorker} onChange={(e) => setNewWorker(e.target.value)} placeholder="+ worker name"
               className="text-xs border border-gray-200 rounded-lg px-2 py-1 w-40 focus:outline-none focus:ring-2 focus:ring-indigo-200" />
             <button onClick={addWorker} className="text-xs px-2 py-1 rounded-lg bg-indigo-50 text-indigo-600 hover:bg-indigo-100 flex items-center gap-1"><UserPlus size={12}/> Add</button>
@@ -992,24 +1459,50 @@ export function ContractManager() {
     (notify as any)._t = setTimeout(() => setToast(null), 2800);
   };
 
-  // load persisted data once
+  const syncTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const skipNextSync = useRef(true);
+
+  // Load persisted data from MongoDB Cloud (fallback to localStorage, then seed)
   useEffect(() => {
     (async () => {
       try {
-        const res = await (window as any).storage?.get("contracts-data", false);
-        if (res?.value) setContracts(JSON.parse(res.value));
-        else setContracts(seedContracts());
+        const cloud = await db.contracts.toArray();
+        if (Array.isArray(cloud) && cloud.length > 0) {
+          setContracts(cloud);
+          try { localStorage.setItem(LS_CONTRACTS_KEY, JSON.stringify(cloud)); } catch {}
+        } else {
+          const local = safeJsonParse<any[]>(localStorage.getItem(LS_CONTRACTS_KEY), []);
+          if (Array.isArray(local) && local.length > 0) {
+            setContracts(local);
+            db.contracts.sync(local).catch(() => {});
+          } else {
+            const seeded = seedContracts();
+            setContracts(seeded);
+            try { localStorage.setItem(LS_CONTRACTS_KEY, JSON.stringify(seeded)); } catch {}
+            db.contracts.sync(seeded).catch(() => {});
+          }
+        }
       } catch {
-        setContracts(seedContracts());
+        const local = safeJsonParse<any[]>(localStorage.getItem(LS_CONTRACTS_KEY), []);
+        setContracts(local.length > 0 ? local : seedContracts());
       }
       setLoaded(true);
     })();
   }, []);
 
-  // persist on every change
+  // Persist to localStorage immediately + debounced MongoDB cloud sync on every change
   useEffect(() => {
     if (!loaded) return;
-    (window as any).storage?.set("contracts-data", JSON.stringify(contracts), false).catch(() => {});
+    if (skipNextSync.current) {
+      skipNextSync.current = false;
+      return;
+    }
+    try { localStorage.setItem(LS_CONTRACTS_KEY, JSON.stringify(contracts)); } catch {}
+    if (syncTimer.current) clearTimeout(syncTimer.current);
+    syncTimer.current = setTimeout(() => {
+      db.contracts.sync(contracts).catch((err) => console.warn("Contract cloud sync failed:", err));
+    }, 800);
+    return () => { if (syncTimer.current) clearTimeout(syncTimer.current); };
   }, [contracts, loaded]);
 
   const updateContract = (id: string, fn: (c: any) => any) =>
@@ -1020,15 +1513,22 @@ export function ContractManager() {
       id: uid(), status: "active", vehicles: [],
       months: [], ...form,
       sanctionedQty: form.sanctionedQty ? +form.sanctionedQty : null,
+      ratePerUnit: form.ratePerUnit ? +form.ratePerUnit : undefined,
+      gstRate: form.gstRate !== "" && form.gstRate !== undefined ? +form.gstRate : undefined,
     };
     setContracts((prev) => [...prev, contract]);
     setModal(null);
     setOpenId(contract.id);
-    notify("Contract ban gaya");
+    notify("Contract ban gaya (Cloud synced)");
   };
 
   const saveEditContract = (form: any) => {
-    setContracts((prev) => prev.map((c) => (c.id === form.id ? { ...c, ...form, sanctionedQty: form.sanctionedQty ? +form.sanctionedQty : null } : c)));
+    setContracts((prev) => prev.map((c) => (c.id === form.id ? {
+      ...c, ...form,
+      sanctionedQty: form.sanctionedQty ? +form.sanctionedQty : null,
+      ratePerUnit: form.ratePerUnit ? +form.ratePerUnit : undefined,
+      gstRate: form.gstRate !== "" && form.gstRate !== undefined ? +form.gstRate : undefined,
+    } : c)));
     setModal(null);
     notify("Contract update ho gaya");
   };

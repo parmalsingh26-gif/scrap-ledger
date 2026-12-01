@@ -1,6 +1,7 @@
 import React, { useState, useMemo, useCallback, useEffect } from 'react';
 import mcrData from '../../Material_Condemnation_Report.json';
 import { McrSummary } from '../components/McrSummary';
+import { API_BASE, authFetch } from '../lib/apiClient';
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -96,10 +97,8 @@ export function StatusBadge({ status }: { status: RowStatus }) {
 
 // ─── API Base ─────────────────────────────────────────────────────────────────
 
-const API_BASE = import.meta.env.PROD ? '/api' : 'http://localhost:5001/api';
-
 async function mcrApi(path: string, options?: RequestInit) {
-  const res = await fetch(`${API_BASE}${path}`, {
+  const res = await authFetch(`${API_BASE}${path}`, {
     ...options,
     headers: { 'Content-Type': 'application/json', ...options?.headers }
   });
@@ -262,13 +261,13 @@ function LotTab() {
       {/* Stats */}
       <div className="grid grid-cols-4 gap-3">
         {[
-          { label: 'Total', val: stats.total, color: 'text-primary', bg: 'bg-primary/10' },
-          { label: 'Delivered', val: stats.delivered, color: 'text-emerald-700', bg: 'bg-emerald-50' },
-          { label: 'Pending', val: stats.pending, color: 'text-amber-700', bg: 'bg-amber-50' },
-          { label: 'Cancelled', val: stats.cancelled, color: 'text-red-700', bg: 'bg-red-50' },
+          { label: 'Total', filter: 'all' as const, val: stats.total, color: 'text-primary', bg: 'bg-primary/10' },
+          { label: 'Delivered', filter: 'delivered' as const, val: stats.delivered, color: 'text-emerald-700', bg: 'bg-emerald-50' },
+          { label: 'Pending', filter: 'pending' as const, val: stats.pending, color: 'text-amber-700', bg: 'bg-amber-50' },
+          { label: 'Cancelled', filter: 'cancelled' as const, val: stats.cancelled, color: 'text-red-700', bg: 'bg-red-50' },
         ].map(s => (
           <div key={s.label} className={`${s.bg} rounded-xl p-3 text-center border border-white/50 cursor-pointer hover:scale-105 transition-transform`}
-            onClick={() => setStatusFilter(s.label.toLowerCase() as any)}>
+            onClick={() => setStatusFilter(s.filter)}>
             <p className={`text-2xl font-extrabold font-data-mono ${s.color}`}>{s.val}</p>
             <p className="text-xs text-outline font-medium mt-0.5">{s.label}</p>
           </div>
@@ -562,6 +561,8 @@ function CoachTab() {
                     <td className="px-3 py-2 text-indigo-700 font-medium">{row.eAuctionDate || '—'}</td>
                     <td className="px-3 py-2 font-mono font-bold text-[10px]">{row.lotNo || '—'}</td>
                     <td className="px-3 py-2">{row.purchaser || <span className="text-outline/40">—</span>}</td>
+                    <td className="px-3 py-2 font-mono font-bold text-on-surface">{row.rate || '—'}</td>
+                    <td className="px-3 py-2 font-mono font-bold text-emerald-600">{row.saleValue || '—'}</td>
                     <td className="px-3 py-2 text-outline text-[10px]">{row.deliveryDate?.toString() || <span className="text-amber-500 font-bold">Not delivered</span>}</td>
                     <td className="px-3 py-2"><StatusBadge status={status} />{saved === row.id && <span className="ml-1 text-[9px] text-emerald-600 font-bold">☁️ Saved!</span>}</td>
                     <td className="px-3 py-2">
@@ -816,6 +817,8 @@ function MPTab() {
                     <td className="px-3 py-2 text-violet-700 font-medium">{row.eAuctionDate || '—'}</td>
                     <td className="px-3 py-2 font-mono font-bold text-[10px]">{row.lotNo || '—'}</td>
                     <td className="px-3 py-2 max-w-[130px] truncate">{row.purchaser || <span className="text-outline/40">—</span>}</td>
+                    <td className="px-3 py-2 font-mono font-bold text-on-surface">{row.rate || '—'}</td>
+                    <td className="px-3 py-2 font-mono font-bold text-emerald-600">{row.saleValue || '—'}</td>
                     <td className="px-3 py-2 text-outline text-[10px]">{row.deliveryDate?.toString() || <span className="text-amber-500 font-bold">Not delivered</span>}</td>
                     <td className="px-3 py-2"><StatusBadge status={status} />{saved === row.id && <span className="ml-1 text-[9px] text-emerald-600 font-bold">☁️ Saved!</span>}</td>
                     <td className="px-3 py-2">
@@ -1021,6 +1024,8 @@ export interface McrLotSuggestion {
   plNo?: string | null;
   section: 'lot' | 'mp';
   condnDate: string | null;
+  rate?: string | number;
+  saleValue?: string | number;
 }
 
 // getMcrLots is synchronous and only returns base JSON.
@@ -1042,6 +1047,8 @@ export function getMcrLots(): McrLotSuggestion[] {
     plNo: (r as any).plNo ?? null,
     section,
     condnDate: r.date ?? null,
+    rate: (r as any).rate,
+    saleValue: (r as any).saleValue,
   });
 
   return [
