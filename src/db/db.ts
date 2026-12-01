@@ -466,7 +466,7 @@ export const db = {
     permanentDelete: (id: string) => apiFetch(`/trash/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   },
   fullBackupExport: (): Promise<any> => apiFetch('/backup/full'),
-  fullBackupRestore: (payload: any): Promise<any> => apiFetch('/backup', { method: 'POST', body: JSON.stringify(payload) }),
+  fullBackupRestore: (payload: any): Promise<any> => apiFetch('/restore/full', { method: 'POST', body: JSON.stringify(payload) }),
   transaction: async (mode: string, tables: any[], fn: () => Promise<void>) => {
     // Just run the function, ignore Dexie transactions
     await fn();

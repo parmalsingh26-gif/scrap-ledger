@@ -3,21 +3,10 @@ import { createPortal } from 'react-dom';
 import { db, useLiveQuery, type OutwardEntry, type Item, type DeliverySlot } from '../db/db';
 import { CategoryBadge } from './CategoryBadge';
 import { useMcrLots, getMcrLots } from '../pages/McrView';
+import { API_BASE, authFetch } from '../lib/apiClient';
 
 // ── MCR API helper // Utility for API calls inside EditOutwardModal
-const MCR_API_BASE = import.meta.env.PROD ? '/api' : 'http://localhost:5001/api';
-
-async function authFetch(url: string, options?: RequestInit) {
-  const token = sessionStorage.getItem('token');
-  return fetch(url, {
-    ...options,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(token ? { 'Authorization': `Bearer ${token}` } : {}),
-      ...options?.headers
-    }
-  });
-}
+const MCR_API_BASE = API_BASE;
 
 async function mcrEditSave(section: string, rowId: string, data: Record<string, string>) {
   try {
